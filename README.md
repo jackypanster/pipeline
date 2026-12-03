@@ -4,8 +4,9 @@ A lightweight, **model-agnostic, tool-agnostic, forge-agnostic** agent developme
 Git + Markdown state bus (`.pipeline/`). Any Git repository and any AI coding agent can adopt it in
 minutes.
 
-Read [CONTRACT.md](CONTRACT.md) for the normative protocol and [DESIGN.md](DESIGN.md) for the
-rationale.
+Read [docs/QUICKSTART.md](docs/QUICKSTART.md) for the concise cross-machine `pipe` & `plite`
+onboarding handbook (including arbitrary models like Grok / DeepSeek / GLM / Qwen / Gemini / GPT),
+[CONTRACT.md](CONTRACT.md) for the normative protocol, and [DESIGN.md](DESIGN.md) for the rationale.
 
 ## How It Works (3 Roles, 4 Steps, 2 Phases)
 
