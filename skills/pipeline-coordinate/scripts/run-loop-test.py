@@ -1668,6 +1668,13 @@ sys.exit(1)
         ])
         pi_eai_txt, pi_eai_u, pi_eai_err = rl_mod._parse_cli_output_detail(pi_empty_after_interrupted)
         pi_eai_v, _ = rl_mod.parse_verdict(pi_eai_txt, "plan")
+
+        pi_replay_stale_msg = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_csr_a, pi_csr_e]}),
+            json.dumps({"type": "message_end", "message": pi_csr_a}),
+            json.dumps({"type": "agent_end", "messages": [pi_csr_e]}),
+        ])
+        pi_rsm_txt, pi_rsm_u, pi_rsm_err = rl_mod._parse_cli_output_detail(pi_replay_stale_msg)
         check("44-pi-text-block-newlines-retries-and-interrupted-turns",
               pb_txt == "VERDICT: ACCEPT | CAUSE: none\nEvidence checked." and pb_v == "ACCEPT"
               and ps_v is None
@@ -1695,8 +1702,10 @@ sys.exit(1)
               and bool(pi_stc_err and "stopReason=error" in pi_stc_err)
               and pi_csm_txt == "" and pi_csm_u is not None and pi_csm_u["total_tokens"] == 15
               and bool(pi_csm_err and "stopReason=error" in pi_csm_err)
-              and pi_eai_txt == "" and pi_eai_v is None and pi_eai_u is not None and pi_eai_u["total_tokens"] == 10 and pi_eai_err is None,
-              f"pb={(pb_txt, pb_v)} ps_v={ps_v} int={(pi_int_txt, pi_int_u)} ret={(pi_ret_txt, pi_ret_u)} sa={(pi_sa_txt, pi_sa_u, pi_sa_err)} pe={(pi_pe_txt, pi_pe_u, pi_pe_err)} os={(pi_os_txt, pi_os_u, pi_os_err)} sr={(pi_sr_txt, pi_sr_u, pi_sr_err)} pts={(pi_pts_txt, pi_pts_u, pi_pts_err)} dts={(pi_dts_txt, pi_dts_u, pi_dts_err)} tu={(pi_tu_txt, pi_tu_u, pi_tu_err)} oa={(pi_oa_txt, pi_oa_err)} ot={(pi_ot_txt, pi_ot_err)} srep={(pi_srep_txt, pi_srep_u, pi_srep_err)} efc={(pi_efc_txt, pi_efc_v, pi_efc_u, pi_efc_err)} stc={(pi_stc_txt, pi_stc_u, pi_stc_err)} csm={(pi_csm_txt, pi_csm_u, pi_csm_err)} eai={(pi_eai_txt, pi_eai_v, pi_eai_u, pi_eai_err)}")
+              and pi_eai_txt == "" and pi_eai_v is None and pi_eai_u is not None and pi_eai_u["total_tokens"] == 10 and pi_eai_err is None
+              and pi_rsm_txt == "" and pi_rsm_u is not None and pi_rsm_u["total_tokens"] == 15
+              and bool(pi_rsm_err and "stopReason=error" in pi_rsm_err),
+              f"pb={(pb_txt, pb_v)} ps_v={ps_v} int={(pi_int_txt, pi_int_u)} ret={(pi_ret_txt, pi_ret_u)} sa={(pi_sa_txt, pi_sa_u, pi_sa_err)} pe={(pi_pe_txt, pi_pe_u, pi_pe_err)} os={(pi_os_txt, pi_os_u, pi_os_err)} sr={(pi_sr_txt, pi_sr_u, pi_sr_err)} pts={(pi_pts_txt, pi_pts_u, pi_pts_err)} dts={(pi_dts_txt, pi_dts_u, pi_dts_err)} tu={(pi_tu_txt, pi_tu_u, pi_tu_err)} oa={(pi_oa_txt, pi_oa_err)} ot={(pi_ot_txt, pi_ot_err)} srep={(pi_srep_txt, pi_srep_u, pi_srep_err)} efc={(pi_efc_txt, pi_efc_v, pi_efc_u, pi_efc_err)} stc={(pi_stc_txt, pi_stc_u, pi_stc_err)} csm={(pi_csm_txt, pi_csm_u, pi_csm_err)} eai={(pi_eai_txt, pi_eai_v, pi_eai_u, pi_eai_err)} rsm={(pi_rsm_txt, pi_rsm_u, pi_rsm_err)}")
 
         # 45. Codex cumulative turn.completed (incl. stale null, interrupted/open turn, abbreviated turns, transient reconnect error), literal U+2028/U+2029, agy stream-json & incomplete stream & cost-only, claude verbose array
         codex_cum = "\n".join([

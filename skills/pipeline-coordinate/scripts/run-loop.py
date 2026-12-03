@@ -805,16 +805,10 @@ def _extract_pi_msg_text(msg):
 def _pi_msg_id_key(msg):
     if not isinstance(msg, dict):
         return None
-    vals = []
-    for k in ("responseId", "id"):
-        v = msg.get(k)
-        if isinstance(v, str):
-            vals.append(v if v else None)
-        elif isinstance(v, int) and not isinstance(v, bool):
-            vals.append(v)
-        else:
-            vals.append(None)
-    ident = tuple(vals)
+    ident = tuple(
+        v if (isinstance(v, str) and v) or (isinstance(v, int) and not isinstance(v, bool)) else None
+        for v in (msg.get("responseId"), msg.get("id"))
+    )
     return ident if any(v is not None for v in ident) else None
 
 
@@ -829,16 +823,47 @@ def _is_valid_ts(val):
     return (isinstance(val, int) and not isinstance(val, bool)) or (isinstance(val, float) and math.isfinite(val))
 
 
-def _sort_msgs_by_ts_if_all(msgs):
+def _pick_pi_terminal(msgs):
     if len(msgs) > 1 and all(_is_valid_ts(m.get("timestamp")) for m in msgs):
-        return sorted(msgs, key=lambda m: m["timestamp"])
-    return msgs
+        return max(enumerate(msgs), key=lambda p: (p[1]["timestamp"], p[0]))[1]
+    return msgs[-1]
+
+
+def _extract_pi_usage(msgs):
+    msg_usages = [m.get("usage") if isinstance(m.get("usage"), dict) else None for m in msgs]
+    if not any(u is not None for u in msg_usages):
+        return None
+
+    rows = []
+    for u in msg_usages:
+        if u is None:
+            rows.append((None,) * 6)
+            continue
+        raw_in, cache_read, cache_write = _opt_int(u.get("input")), _opt_int(u.get("cacheRead")), _opt_int(u.get("cacheWrite"))
+        # Require ALL input components (input + cacheRead + cacheWrite) to compute inclusive input_tokens.
+        inp = (raw_in + cache_read + cache_write) if None not in (raw_in, cache_read, cache_write) else None
+        out, reas, tot = _opt_int(u.get("output")), _opt_int(u.get("reasoning")), _opt_int(u.get("totalTokens"))
+        if tot is None and inp is not None and out is not None:
+            tot = inp + out
+        cost_raw = u.get("cost")
+        cost = _opt_float(cost_raw.get("total")) if isinstance(cost_raw, dict) else _opt_float(cost_raw)
+        rows.append((inp, cache_read, out, reas, tot, cost))
+
+    cols = list(zip(*rows))
+    usage = {
+        "input_tokens": _all_opt_ints(cols[0]),
+        "cached_input_tokens": _all_opt_ints(cols[1]),
+        "output_tokens": _all_opt_ints(cols[2]),
+        "reasoning_tokens": _all_opt_ints(cols[3]),
+        "total_tokens": _all_opt_ints(cols[4]),
+        "cost_usd": _all_opt_floats(cols[5]),
+        "source": "pi_json",
+    }
+    return usage if _has_usage_metrics(usage) else None
 
 
 def _parse_pi_jsonl(events):
-    if not events:
-        return None
-    if not all(_ev_str(ev, "type") in PI_ALL_EVENT_TYPES for ev in events):
+    if not events or not all(_ev_str(ev, "type") in PI_ALL_EVENT_TYPES for ev in events):
         return None
     has_pi_lifecycle = any(_ev_str(ev, "type") in PI_LIFECYCLE_EVENT_TYPES for ev in events)
     has_pi_tool = any(
@@ -849,27 +874,22 @@ def _parse_pi_jsonl(events):
     if not (has_pi_lifecycle or has_pi_tool):
         return None
 
-    # Walk chronologically to deduplicate message_end/turn_end/agent_end within each cycle
-    # without dropping completed messages across retry cycles or interrupted turns.
-    completed_msgs = []
-    cycle_msgs = []
-    last_cycle_msgs = []
-    settled_aborted = False
-    agent_open = False
-    turn_open = False
-    msg_open = False
-    open_tool_ids = set()
-    open_unnamed_tools = 0
+    seen, cycle_new = [], []
+    last_msg = None
+    settled_aborted = agent_open = turn_open = msg_open = False
+    open_tool_ids, open_unnamed_tools = set(), 0
+
+    def _record_seen(msg):
+        if any(_pi_msg_matches(s, msg) for s in seen):
+            return False
+        seen.append(msg)
+        return True
 
     for ev in events:
         etype = _ev_str(ev, "type")
         if etype == "agent_start":
-            if cycle_msgs:
-                completed_msgs.extend(cycle_msgs)
-                completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
-                cycle_msgs = []
             agent_open = True
-            last_cycle_msgs = []
+            cycle_new, last_msg = [], None
         elif etype == "turn_start":
             turn_open = True
         elif etype == "message_start":
@@ -886,142 +906,49 @@ def _parse_pi_jsonl(events):
                 open_tool_ids.discard(tid)
             else:
                 open_unnamed_tools = max(0, open_unnamed_tools - 1)
-        elif etype == "message_end":
+        elif etype in ("message_end", "turn_end"):
             msg_open = False
+            if etype == "turn_end":
+                turn_open = False
             m = ev.get("message")
-            if isinstance(m, dict) and m.get("role") == "assistant":
-                cycle_msgs.append(m)
-        elif etype == "turn_end":
-            turn_open = False
-            msg_open = False
-            m = ev.get("message")
-            if isinstance(m, dict) and m.get("role") == "assistant":
-                if not cycle_msgs or cycle_msgs[-1] != m:
-                    cycle_msgs.append(m)
+            if isinstance(m, dict) and m.get("role") == "assistant" and _record_seen(m):
+                cycle_new.append(m)
+                last_msg = _pick_pi_terminal(([last_msg] if last_msg is not None else []) + [m])
         elif etype == "agent_end" and isinstance(ev.get("messages"), list):
-            agent_open = False
-            turn_open = False
-            msg_open = False
+            agent_open = turn_open = msg_open = False
             open_tool_ids.clear()
             open_unnamed_tools = 0
-            end_asst = [
-                m for m in ev["messages"]
-                if isinstance(m, dict) and m.get("role") == "assistant"
-            ]
-            # Strip longest suffix of completed_msgs matching a prefix of end_asst
-            # (handles both full-history and suffix-only replays across cycles).
-            overlap_k = 0
-            for k in range(min(len(completed_msgs), len(end_asst)), 0, -1):
-                if all(_pi_msg_matches(a, b) for a, b in zip(completed_msgs[-k:], end_asst[:k])):
-                    overlap_k = k
-                    break
-            end_rem = end_asst[overlap_k:]
-            # Detect any remaining messages in end_rem that already exist in completed_msgs
-            # (by equality or explicit message ID). Messages in end_rem that precede an
-            # already-completed message are inserted BEFORE it rather than appended after it,
-            # so a summary replay like agent_end([T]) -> agent_end([A, T]) never revives older A.
-            def _find_in_completed(m):
-                for ci, cm in enumerate(completed_msgs):
-                    if _pi_msg_matches(cm, m):
-                        return ci
-                return None
-
-            prior_prefix = []
-            end_new = []
-            insert_before_idx = None
-            last_comp_overlap = -1
-            for ei, em in enumerate(end_rem):
-                ci = _find_in_completed(em)
-                if ci is not None:
-                    last_comp_overlap = ei
-                    if insert_before_idx is None:
-                        insert_before_idx = ci
-            if last_comp_overlap >= 0:
-                for ei, em in enumerate(end_rem):
-                    if _find_in_completed(em) is not None:
-                        continue
-                    if ei < last_comp_overlap:
-                        prior_prefix.append(em)
-                    else:
-                        end_new.append(em)
-                if prior_prefix:
-                    pos = insert_before_idx if insert_before_idx is not None else 0
-                    completed_msgs = completed_msgs[:pos] + prior_prefix + completed_msgs[pos:]
-            else:
-                end_new = [m for m in end_rem if _find_in_completed(m) is None]
-
-            # Deduplicate cycle_msgs against all already-covered messages in end_asst
-            # (including prior_prefix and prior completed_msgs replays) so messages are
-            # neither double-counted nor revived ahead of a terminal summary message.
-            already_covered_in_end = [
-                em for em in end_asst
-                if not any(_pi_msg_matches(em, en) for en in end_new)
-            ]
-            remaining_cycle = [
-                cm for cm in cycle_msgs
-                if not any(_pi_msg_matches(cm, em) for em in already_covered_in_end)
-            ]
-
-            # Preserve agent_end's authoritative order and timestamped chronology when merging with remaining_cycle.
-            if not end_new:
-                merged = list(remaining_cycle)
-            else:
-                overlap_pairs = []
-                for ci, cm in enumerate(remaining_cycle):
-                    for ei, em in enumerate(end_new):
-                        if _pi_msg_matches(cm, em):
-                            overlap_pairs.append((ci, ei))
-                            break
-                if not overlap_pairs:
-                    merged = list(remaining_cycle) + list(end_new)
-                else:
-                    last_ci, last_ei = overlap_pairs[-1]
-                    before = [
-                        cm for i, cm in enumerate(remaining_cycle)
-                        if i < last_ci and not any(_pi_msg_matches(cm, en) for en in end_new)
-                    ]
-                    after = [
-                        cm for i, cm in enumerate(remaining_cycle)
-                        if i > last_ci and not any(_pi_msg_matches(cm, en) for en in end_new)
-                    ]
-                    end_head = end_new[:last_ei + 1]
-                    end_tail = end_new[last_ei + 1:]
-                    merged = before + end_head + after + end_tail
-            merged = _sort_msgs_by_ts_if_all(merged)
-            completed_msgs.extend(merged)
-            completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
-            if merged and prior_prefix:
-                extra_merged = [
-                    m for m in merged
-                    if not any(_pi_msg_matches(m, em) for em in end_asst)
-                ]
-                last_cycle_msgs = _sort_msgs_by_ts_if_all(list(end_asst) + extra_merged)
-            elif merged:
-                last_cycle_msgs = list(merged)
-            elif prior_prefix:
-                last_cycle_msgs = _sort_msgs_by_ts_if_all(list(end_asst))
+            end_asst = [m for m in ev["messages"] if isinstance(m, dict) and m.get("role") == "assistant"]
+            end_new = [m for m in end_asst if _record_seen(m)]
+            last_overlap_ci = max(
+                (i for i, cm in enumerate(cycle_new) if any(_pi_msg_matches(cm, em) for em in end_asst)),
+                default=-1,
+            )
+            if last_overlap_ci >= 0:
+                last_msg = _pick_pi_terminal(end_asst + cycle_new[last_overlap_ci + 1:])
+            elif end_new:
+                last_msg = _pick_pi_terminal(cycle_new + end_asst)
+            elif cycle_new:
+                last_msg = _pick_pi_terminal(cycle_new)
             elif not end_asst:
-                last_cycle_msgs = []
-            cycle_msgs = []
+                last_msg = None
+            elif last_msg is None:
+                last_msg = _pick_pi_terminal(end_asst)
+            elif all(_is_valid_ts(m.get("timestamp")) for m in [last_msg] + end_asst):
+                last_msg = _pick_pi_terminal([last_msg] + end_asst)
+            cycle_new = []
         elif etype == "agent_settled" and ev.get("aborted") is True:
             settled_aborted = True
 
-    if cycle_msgs:
-        completed_msgs.extend(cycle_msgs)
-        completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
-        last_cycle_msgs = _sort_msgs_by_ts_if_all(list(cycle_msgs))
+    open_parts = [
+        name for flag, name in (
+            (msg_open, "message_start"),
+            (turn_open, "turn_start"),
+            (bool(open_tool_ids or open_unnamed_tools > 0), "tool_execution_start"),
+            (agent_open, "agent_start"),
+        ) if flag
+    ]
 
-    open_parts = []
-    if msg_open:
-        open_parts.append("message_start")
-    if turn_open:
-        open_parts.append("turn_start")
-    if open_tool_ids or open_unnamed_tools > 0:
-        open_parts.append("tool_execution_start")
-    if agent_open:
-        open_parts.append("agent_start")
-
-    last_msg = last_cycle_msgs[-1] if last_cycle_msgs else None
     last_sr = _ev_str(last_msg, "stopReason") if last_msg else None
     text = "" if (open_parts or last_sr == "toolUse") else (_extract_pi_msg_text(last_msg) if last_msg else "")
 
@@ -1034,56 +961,8 @@ def _parse_pi_jsonl(events):
     elif open_parts:
         cli_error = f"pi incomplete stream (open {', '.join(open_parts)})"
 
-    if not completed_msgs or msg_open:
-        return text, None, cli_error
-
-    msg_usages = [m.get("usage") if isinstance(m.get("usage"), dict) else None for m in completed_msgs]
-    if not any(u is not None for u in msg_usages):
-        return text, None, cli_error
-
-    inputs, cacheds, outputs, reasonings, totals, costs = [], [], [], [], [], []
-    for u in msg_usages:
-        if u is None:
-            inputs.append(None)
-            cacheds.append(None)
-            outputs.append(None)
-            reasonings.append(None)
-            totals.append(None)
-            costs.append(None)
-            continue
-        raw_in = _opt_int(u.get("input"))
-        cache_read = _opt_int(u.get("cacheRead"))
-        cache_write = _opt_int(u.get("cacheWrite"))
-        # Require ALL input components (input + cacheRead + cacheWrite) to be known before
-        # computing inclusive input_tokens (never substitute 0 for missing/null cache components).
-        if raw_in is not None and cache_read is not None and cache_write is not None:
-            inp = raw_in + cache_read + cache_write
-        else:
-            inp = None
-        out = _opt_int(u.get("output"))
-        reas = _opt_int(u.get("reasoning"))
-        tot = _opt_int(u.get("totalTokens"))
-        if tot is None and inp is not None and out is not None:
-            tot = inp + out
-        cost_raw = u.get("cost")
-        cost = _opt_float(cost_raw.get("total")) if isinstance(cost_raw, dict) else _opt_float(cost_raw)
-        inputs.append(inp)
-        cacheds.append(cache_read)
-        outputs.append(out)
-        reasonings.append(reas)
-        totals.append(tot)
-        costs.append(cost)
-
-    usage = {
-        "input_tokens": _all_opt_ints(inputs),
-        "cached_input_tokens": _all_opt_ints(cacheds),
-        "output_tokens": _all_opt_ints(outputs),
-        "reasoning_tokens": _all_opt_ints(reasonings),
-        "total_tokens": _all_opt_ints(totals),
-        "cost_usd": _all_opt_floats(costs),
-        "source": "pi_json",
-    }
-    return text, (usage if _has_usage_metrics(usage) else None), cli_error
+    usage = None if (not seen or msg_open) else _extract_pi_usage(seen)
+    return text, usage, cli_error
 
 
 def _parse_cli_output_detail(raw_stdout):
