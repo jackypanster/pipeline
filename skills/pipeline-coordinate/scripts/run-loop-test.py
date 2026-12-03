@@ -1052,6 +1052,974 @@ print("NEEDS_HUMAN: capture prompt only")
               bool(fm_lines34) and errs34 == [],
               f"fm_lines={len(fm_lines34)} errs={errs34} sample={sample_plan34!r}")
 
+        # --- Token & Cost Telemetry Tests (35-41) ---
+        rl_spec = _ilu.spec_from_file_location("run_loop_mod", str(RUNNER))
+        rl_mod = _ilu.module_from_spec(rl_spec)
+        rl_spec.loader.exec_module(rl_mod)
+
+        # 35. Direct unit tests for parse_cli_output across exact live codex/claude/agy/pi JSON schemas
+        codex_sample = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "01a23608-78a8-77f2-b20a-f572d79d1e1d"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Inspecting diff..."}}),
+            json.dumps({"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "pytest", "exit_code": 0, "status": "completed"}}),
+            json.dumps({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none\nAll checks green."}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 46937, "cached_input_tokens": 31872, "cache_write_input_tokens": 0, "output_tokens": 49, "reasoning_output_tokens": 0}}),
+        ]) + "\n"
+        c_txt, c_u = rl_mod.parse_cli_output(codex_sample)
+        codex_minimal = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "OK"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}}),
+        ])
+        _, c_min_u = rl_mod.parse_cli_output(codex_minimal)
+
+        claude_sample = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "VERDICT: REJECT | CAUSE: weak_test\nAdd mutation test.",
+            "total_cost_usd": 0.21185125,
+            "usage": {
+                "input_tokens": 4,
+                "cache_creation_input_tokens": 33877,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 4,
+                "output_tokens_details": {"thinking_tokens": 0},
+            },
+            "modelUsage": {
+                "group/cc-sonnet[1m]": {
+                    "inputTokens": 4,
+                    "outputTokens": 4,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 33877,
+                    "costUSD": 0.21185125,
+                    "thinkingTokens": 0,
+                }
+            },
+        })
+        cl_txt, cl_u = rl_mod.parse_cli_output(claude_sample)
+
+        agy_sample = json.dumps({
+            "conversation_id": "b1213037-f9a5-4680-be20-0d2c3f9ee67d",
+            "status": "SUCCESS",
+            "response": "NEEDS_HUMAN: Need DB choice\n1. SQLite or Postgres?\n",
+            "duration_seconds": 18.62941,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 16950,
+                "output_tokens": 997,
+                "thinking_tokens": 995,
+                "cache_read_tokens": 0,
+                "total_tokens": 17947,
+            },
+        })
+        ag_txt, ag_u = rl_mod.parse_cli_output(agy_sample)
+
+        pi_msg1 = {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "Step 1"}, {"type": "toolCall", "id": "tc1", "name": "bash"}],
+            "usage": {"input": 1000, "output": 20, "cacheRead": 200, "cacheWrite": 50, "reasoning": 10, "totalTokens": 1270, "cost": {"total": 0.005}},
+        }
+        pi_msg2 = {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "Step 2"}, {"type": "text", "text": "Implemented.\n\n## Assumptions\n- none"}],
+            "usage": {"input": 2000, "output": 35, "cacheRead": 300, "cacheWrite": 0, "reasoning": 19, "totalTokens": 2335, "cost": {"total": 0.012}},
+        }
+        pi_sample = "\n".join([
+            json.dumps({"type": "session", "version": 3, "id": "s1"}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "message_end", "message": pi_msg1}),
+            json.dumps({"type": "turn_end", "message": pi_msg1, "toolResults": []}),
+            json.dumps({"type": "message_end", "message": pi_msg2}),
+            json.dumps({"type": "turn_end", "message": pi_msg2, "toolResults": []}),
+            json.dumps({"type": "agent_end", "messages": [{"role": "user", "content": "hi"}, pi_msg1, pi_msg2]}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ]) + "\n"
+        pi_txt, pi_u = rl_mod.parse_cli_output(pi_sample)
+
+        check("35-parse-cli-output-codex-claude-agy-pi-schemas",
+              c_txt == "VERDICT: ACCEPT | CAUSE: none\nAll checks green."
+              and c_u == {"input_tokens": 46937, "cached_input_tokens": 31872, "output_tokens": 49, "reasoning_tokens": 0, "total_tokens": 46986, "cost_usd": None, "source": "codex_json"}
+              and c_min_u == {"input_tokens": 100, "cached_input_tokens": None, "output_tokens": 20, "reasoning_tokens": None, "total_tokens": 120, "cost_usd": None, "source": "codex_json"}
+              and cl_txt == "VERDICT: REJECT | CAUSE: weak_test\nAdd mutation test."
+              and cl_u == {"input_tokens": 33881, "cached_input_tokens": 0, "output_tokens": 4, "reasoning_tokens": 0, "total_tokens": 33885, "cost_usd": 0.21185125, "source": "claude_json"}
+              and ag_txt == "NEEDS_HUMAN: Need DB choice\n1. SQLite or Postgres?\n"
+              and ag_u == {"input_tokens": 16950, "cached_input_tokens": 0, "output_tokens": 997, "reasoning_tokens": 995, "total_tokens": 17947, "cost_usd": None, "source": "agy_json"}
+              and pi_txt == "Implemented.\n\n## Assumptions\n- none"
+              and pi_u == {"input_tokens": 3550, "cached_input_tokens": 500, "output_tokens": 55, "reasoning_tokens": 29, "total_tokens": 3605, "cost_usd": 0.017, "source": "pi_json"},
+              f"c={(c_txt, c_u)} c_min={c_min_u} cl={(cl_txt, cl_u)} ag={(ag_txt, ag_u)} pi={(pi_txt, pi_u)}")
+
+        # 36. Plain-text, arbitrary JSON, malformed JSON fallback, and strict line-1 preservation
+        pt_raw = "VERDICT: ACCEPT | CAUSE: none\nEvidence checked.\n"
+        pt_txt, pt_u = rl_mod.parse_cli_output(pt_raw)
+        mixed_raw = "VERDICT: ACCEPT | CAUSE: none\n{\"type\": \"result\", \"result\": \"fake\"}\n"
+        mx_txt, mx_u = rl_mod.parse_cli_output(mixed_raw)
+        unk_raw = "{\"hello\": \"world\"}\n"
+        unk_txt, unk_u = rl_mod.parse_cli_output(unk_raw)
+        bad_raw = "{\"type\": \"result\", \"usage\": "
+        bad_txt, bad_u = rl_mod.parse_cli_output(bad_raw)
+        agy_leading_nl = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "\nVERDICT: ACCEPT | CAUSE: none\n", "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}})
+        lead_txt, lead_u = rl_mod.parse_cli_output(agy_leading_nl)
+        lead_v, _ = rl_mod.parse_verdict(lead_txt, mode="code")
+        check("36-parse-cli-output-plaintext-and-malformed-fallback",
+              (pt_txt, pt_u) == (pt_raw, None)
+              and (mx_txt, mx_u) == (mixed_raw, None)
+              and (unk_txt, unk_u) == (unk_raw, None)
+              and (bad_txt, bad_u) == (bad_raw, None)
+              and lead_u is not None and lead_v is None,
+              f"pt={(pt_txt, pt_u)} mx={(mx_txt, mx_u)} unk={(unk_txt, unk_u)} bad={(bad_txt, bad_u)} lead_v={lead_v}")
+
+        # 37. Full 4-step E2E with mixed JSON CLIs (agy planner, pi impl, codex reviewer):
+        #     verifies Phase I vs Phase II aggregation, 0 planner tokens in Phase II, status --json, and human status output
+        planner_agy = stubs / "planner-agy.py"
+        _write_exe(planner_agy, """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+cnt_file = Path(sys.argv[1])
+feat = sys.argv[2]
+n = int(cnt_file.read_text()) + 1 if cnt_file.exists() else 1
+cnt_file.write_text(str(n))
+p = Path(".pipeline") / feat / "plan.md"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(
+    f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
+    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. rev {n}\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "conversation_id": f"conv-{n}",
+    "status": "SUCCESS",
+    "response": f"authored plan revision {n}\\n",
+    "duration_seconds": 4.2,
+    "num_turns": 1,
+    "usage": {"input_tokens": 16950, "output_tokens": 997, "thinking_tokens": 995, "cache_read_tokens": 0, "total_tokens": 17947},
+}))
+""")
+        impl_pi = stubs / "impl-pi.py"
+        _write_exe(impl_pi, """#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+counter = Path(sys.argv[1])
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+Path("delivered.txt").write_text(f"pi round {n}\\n")
+subprocess.run(["git", "add", "delivered.txt"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", f"pi impl round {n}"], check=True)
+msg = {
+    "role": "assistant",
+    "content": [{"type": "thinking", "thinking": "working"}, {"type": "text", "text": f"Done round {n}\\n\\n## Assumptions\\n- none"}],
+    "usage": {"input": 5000, "output": 40, "cacheRead": 200, "cacheWrite": 0, "reasoning": 12, "totalTokens": 5240, "cost": {"total": 0.015}},
+}
+print(json.dumps({"type": "session", "version": 3, "id": f"pi-{n}"}))
+print(json.dumps({"type": "message_end", "message": msg}))
+print(json.dumps({"type": "turn_end", "message": msg, "toolResults": []}))
+print(json.dumps({"type": "agent_end", "messages": [msg]}))
+print(json.dumps({"type": "agent_settled", "aborted": False}))
+""")
+        rev_codex = stubs / "rev-codex.py"
+        _write_exe(rev_codex, """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+_ = sys.stdin.read()
+q = Path(sys.argv[1])
+lines = q.read_text().splitlines()
+verdict = lines.pop(0)
+q.write_text("\\n".join(lines) + ("\\n" if lines else ""))
+print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
+print(json.dumps({"type": "turn.started"}))
+print(json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "Checking files..."}}))
+print(json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": verdict + "\\nEvidence verified."}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10000, "cached_input_tokens": 4000, "cache_write_input_tokens": 0, "output_tokens": 50, "reasoning_output_tokens": 10}}))
+""")
+        w37 = _mk_fresh_repo(root, "t37", git_env=git_env)
+        q37 = root / "q37.txt"
+        q37.write_text(
+            "VERDICT: REJECT | CAUSE: plan_design\n"
+            "VERDICT: ACCEPT | CAUSE: none\n"
+            "VERDICT: REJECT | CAUSE: impl_bug\n"
+            "VERDICT: ACCEPT | CAUSE: none\n"
+        )
+        c37 = _mk_config(
+            root, "t37",
+            [str(impl_pi), str(root / "impl37"), "{prompt}"],
+            [str(rev_codex), str(q37)],
+            planner_cmd=[str(planner_agy), str(root / "plan37"), FEATURE, "{prompt}"],
+            planner_model="agy-frontier", impl_model="pi-impl", rev_model="codex-rev",
+        )
+        r37 = _run("run", "--repo", str(w37), "--feature", FEATURE, "--idea", "Telemetry E2E", "--config", str(c37), env=git_env)
+        st37_json = _run("status", "--repo", str(w37), "--feature", FEATURE, "--json", env=git_env)
+        st37_human = _run("status", "--repo", str(w37), "--feature", FEATURE, env=git_env)
+        st37 = json.loads(st37_json.stdout) if st37_json.returncode == 0 else {}
+        us37 = st37.get("usage_summary") or {}
+        invs37 = st37.get("invocations") or []
+        p2_planner_invs = [i for i in invs37 if i.get("phase") == "phase2" and i.get("role") == "planner"]
+        check("37-e2e-4step-mixed-cli-json-usage-phase1-vs-phase2-and-status",
+              r37.returncode == 0 and st37_json.returncode == 0 and st37_human.returncode == 0
+              and us37.get("invocations") == 8 and us37.get("invocations_with_usage") == 8
+              and us37.get("phase2_planner_invocations") == 0 and len(p2_planner_invs) == 0
+              and us37.get("roles", {}).get("planner", {}).get("total_tokens") == 35894
+              and us37.get("roles", {}).get("planner", {}).get("cost_usd") is None
+              and us37.get("roles", {}).get("plan_review", {}).get("total_tokens") == 20100
+              and us37.get("roles", {}).get("impl", {}).get("total_tokens") == 10480
+              and us37.get("roles", {}).get("impl", {}).get("cost_usd") == 0.03
+              and us37.get("roles", {}).get("review", {}).get("total_tokens") == 20100
+              and us37.get("phase1", {}).get("total_tokens") == 55994
+              and us37.get("phase1", {}).get("cost_usd") is None
+              and us37.get("phase1", {}).get("source") == "agy_json+codex_json"
+              and us37.get("phase2", {}).get("total_tokens") == 30580
+              and us37.get("phase2", {}).get("cost_usd") is None
+              and us37.get("phase2", {}).get("source") == "codex_json+pi_json"
+              and us37.get("overall", {}).get("total_tokens") == 86574
+              and us37.get("overall", {}).get("cost_usd") is None
+              and us37.get("overall", {}).get("source") == "agy_json+codex_json+pi_json"
+              and us37.get("observed", {}).get("overall", {}).get("cost_usd_known") == 0.03
+              and us37.get("observed", {}).get("overall", {}).get("cost_reported") == 2
+              and us37.get("observed", {}).get("phase2", {}).get("cost_reported") == 2
+              and "USAGE total=86574" in st37_human.stdout
+              and "cost=partial($0.0300,2/8)" in st37_human.stdout
+              and "phase1=55994 phase2=30580" in st37_human.stdout,
+              f"rc={r37.returncode} err={r37.stderr} us37={us37} human={st37_human.stdout!r}")
+
+        # 38. Claude JSON NEEDS_HUMAN pause + resume preserves Phase I pre-pause usage & accumulates complete cost_usd
+        planner_claude_ask = stubs / "planner-claude-ask.py"
+        _write_exe(planner_claude_ask, """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+feat = sys.argv[1]
+prompt = sys.argv[2]
+if "--- HUMAN ANSWERS ---" not in prompt:
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False,
+        "result": "NEEDS_HUMAN: Pick output format\\n1. JSON or text?",
+        "total_cost_usd": 0.12,
+        "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 0, "output_tokens": 20},
+    }))
+    sys.exit(0)
+p = Path(".pipeline") / feat / "plan.md"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(
+    f"---\\nfeature: {feat}\\nplanner_model: claude-opus\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
+    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. Use JSON\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "type": "result", "subtype": "success", "is_error": False,
+    "result": "Plan authored.",
+    "total_cost_usd": 0.08,
+    "usage": {"input_tokens": 5, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1000, "output_tokens": 30},
+}))
+""")
+        rev_claude = stubs / "rev-claude.py"
+        _write_exe(rev_claude, """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+_ = sys.stdin.read()
+q = Path(sys.argv[1])
+lines = q.read_text().splitlines()
+verdict = lines.pop(0)
+q.write_text("\\n".join(lines) + ("\\n" if lines else ""))
+print(json.dumps({
+    "type": "result", "subtype": "success", "is_error": False,
+    "result": verdict + "\\nReviewed.",
+    "total_cost_usd": 0.05,
+    "usage": {"input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 100, "output_tokens": 20},
+}))
+""")
+        w38 = _mk_fresh_repo(root, "t38", git_env=git_env)
+        q38 = root / "q38.txt"
+        q38.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c38 = _mk_config(
+            root, "t38",
+            [str(impl_pi), str(root / "impl38"), "{prompt}"],
+            [str(rev_claude), str(q38)],
+            planner_cmd=[str(planner_claude_ask), FEATURE, "{prompt}"],
+            planner_model="claude-opus", impl_model="pi-impl", rev_model="claude-sonnet",
+        )
+        r38a = _run("run", "--repo", str(w38), "--feature", FEATURE, "--idea", "Claude pause resume", "--config", str(c38), env=git_env)
+        r38b = _run("resume", "--repo", str(w38), "--feature", FEATURE, "--answer", "1. JSON", "--config", str(c38), env=git_env)
+        st38 = json.loads(_run("status", "--repo", str(w38), "--feature", FEATURE, "--json", env=git_env).stdout)
+        st38_h = _run("status", "--repo", str(w38), "--feature", FEATURE, env=git_env)
+        us38 = st38.get("usage_summary") or {}
+        check("38-e2e-claude-json-needs-human-resume-accumulates-usage",
+              r38a.returncode == 3 and r38b.returncode == 0
+              and us38.get("invocations") == 5 and us38.get("invocations_with_usage") == 5
+              and us38.get("roles", {}).get("planner", {}).get("input_tokens") == 2015
+              and us38.get("roles", {}).get("planner", {}).get("cached_input_tokens") == 1000
+              and us38.get("roles", {}).get("planner", {}).get("cost_usd") == 0.2
+              and us38.get("roles", {}).get("planner", {}).get("reasoning_tokens") is None
+              and us38.get("overall", {}).get("cost_usd") == 0.315
+              and "cost=$0.3150" in st38_h.stdout and "cost=partial" not in st38_h.stdout
+              and us38.get("phase2_planner_invocations") == 0,
+              f"r38a={r38a.returncode} r38b={r38b.returncode}/{r38b.stderr} us38={us38} h={st38_h.stdout!r}")
+
+        # 39. Plain-text E2E run records 8 null-usage invocations without regressions and omits USAGE line in human status
+        st24_human = _run("status", "--repo", str(w24), "--feature", FEATURE, env=git_env)
+        us24 = st24_obj.get("usage_summary") or {}
+        invs24 = st24_obj.get("invocations") or []
+        check("39-plaintext-e2e-records-null-usage-and-omits-usage-line",
+              len(invs24) == 8 and us24.get("invocations") == 8 and us24.get("invocations_with_usage") == 0
+              and all(i.get("usage") is None for i in invs24)
+              and us24.get("overall", {}).get("total_tokens") is None
+              and us24.get("overall", {}).get("cost_usd") is None
+              and us24.get("overall", {}).get("source") is None
+              and st24_human.returncode == 0 and "USAGE " not in st24_human.stdout,
+              f"len_invs={len(invs24)} us24={us24} human={st24_human.stdout!r}")
+
+        # 40. Legacy state.json without usage_summary / invocations remains 100% readable
+        w40 = _mk_fixture(root, "t40", stage="review", tail_trans="review→review · completed", git_env=git_env)
+        common40 = Path(_git(w40, "rev-parse", "--path-format=absolute", "--git-common-dir", env=git_env))
+        legacy_dir = common40 / "pipeline-runs" / FEATURE
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "state.json").write_text(json.dumps({
+            "status": "accept",
+            "feature": FEATURE,
+            "repo": str(w40),
+            "phase": "phase2",
+            "step": "review",
+            "exit_code": 0,
+            "reason": "",
+        }), encoding="utf-8")
+        st40_j = _run("status", "--repo", str(w40), "--feature", FEATURE, "--json", env=git_env)
+        st40_h = _run("status", "--repo", str(w40), "--feature", FEATURE, env=git_env)
+        st40_obj = json.loads(st40_j.stdout) if st40_j.returncode == 0 else {}
+        check("40-legacy-state-json-without-usage-fields-readable",
+              st40_j.returncode == 0 and st40_h.returncode == 0
+              and st40_obj.get("status") == "accept" and st40_obj.get("exit_code") == 0
+              and st40_obj.get("usage_summary") is None and st40_obj.get("invocations") == []
+              and "STATUS feature=demo-feat status=accept" in st40_h.stdout and "USAGE " not in st40_h.stdout,
+              f"st40_j={st40_j.returncode}/{st40_j.stderr} obj={st40_obj} h={st40_h.stdout!r}")
+
+        # 41. init-config (all detected CLI branches: agy, claude fallback, pi, codex) & runners.example.json emit verified JSON flags
+        fake_bin_all = root / "bin-all"
+        fake_bin_all.mkdir()
+        for bname in ("agy", "pi", "codex"):
+            _write_exe(fake_bin_all / bname, "#!/bin/sh\nexit 0\n")
+        env_all = git_env.copy()
+        env_all["PATH"] = str(fake_bin_all) + os.pathsep + env_all.get("PATH", "")
+        cfg41_all = root / "gen41-all.json"
+        r41_all = _run("init-config", "--output", str(cfg41_all), env=env_all)
+        g41_all = json.loads(cfg41_all.read_text()) if cfg41_all.is_file() else {}
+
+        fake_bin_claude = root / "bin-claude"
+        fake_bin_claude.mkdir()
+        for bname in ("claude", "pi", "codex"):
+            _write_exe(fake_bin_claude / bname, "#!/bin/sh\nexit 0\n")
+        env_claude = git_env.copy()
+        env_claude["PATH"] = str(fake_bin_claude)
+        cfg41_cl = root / "gen41-claude.json"
+        r41_cl = _run("init-config", "--output", str(cfg41_cl), env=env_claude)
+        g41_cl = json.loads(cfg41_cl.read_text()) if cfg41_cl.is_file() else {}
+
+        ex_planner_argv = ex30["planner"]["argv"]
+        ex_impl_argv = ex30["implementer"]["argv"]
+        ex_rev_argv = ex30["reviewer"]["argv"]
+        ex_claude_argvs = [v["argv"] for v in ex30.get("_swappable_examples", {}).values()]
+        def _has_pair(argv, flag, val):
+            return any(argv[i] == flag and i + 1 < len(argv) and argv[i + 1] == val for i in range(len(argv)))
+        gen_agy_p = g41_all.get("planner", {}).get("argv", [])
+        gen_pi_i = g41_all.get("implementer", {}).get("argv", [])
+        gen_codex_r = g41_all.get("reviewer", {}).get("argv", [])
+        gen_cl_p = g41_cl.get("planner", {}).get("argv", [])
+        check("41-init-config-and-example-enable-verified-json-flags",
+              r41_all.returncode == 0 and r41_cl.returncode == 0
+              and _has_pair(ex_planner_argv, "--output-format", "json") and _has_pair(ex_planner_argv, "-p", "{prompt}")
+              and _has_pair(ex_impl_argv, "--mode", "json") and "--json" in ex_rev_argv
+              and all(_has_pair(a, "--output-format", "json") for a in ex_claude_argvs)
+              and _has_pair(gen_agy_p, "--output-format", "json") and _has_pair(gen_agy_p, "-p", "{prompt}")
+              and _has_pair(gen_pi_i, "--mode", "json") and "--json" in gen_codex_r
+              and _has_pair(gen_cl_p, "--output-format", "json"),
+              f"gen_agy={gen_agy_p} gen_pi={gen_pi_i} gen_codex={gen_codex_r} gen_cl={gen_cl_p}")
+
+        # 42. Pi stopReason=length/error/aborted (exit 0) and Codex turn.failed fail closed and preserve diagnostic
+        rev_pi_trunc = stubs / "rev-pi-trunc.py"
+        _write_exe(rev_pi_trunc, """#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.read()
+msg = {
+    "role": "assistant",
+    "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none\\nTruncated..."}],
+    "stopReason": "length",
+    "usage": {"input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 150, "cost": {"total": 0.001}},
+}
+print(json.dumps({"type": "session", "version": 3, "id": "s-trunc"}))
+print(json.dumps({"type": "agent_end", "messages": [msg]}))
+print(json.dumps({"type": "agent_settled", "aborted": False}))
+""")
+        w42a = _mk_fixture(root, "t42a", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        c42a = _mk_config(root, "t42a", [str(impl_ok), str(root / "cnt42a"), "{prompt}"], [str(rev_pi_trunc)])
+        r42a = _run("review-plan", "--repo", str(w42a), "--config", str(c42a), env=git_env)
+
+        rev_codex_fail = stubs / "rev-codex-fail.py"
+        _write_exe(rev_codex_fail, """#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.read()
+sys.stderr.write("startup-noise " * 40 + "\\ncodex turn.failed: rate limit exceeded\\n")
+print(json.dumps({"type": "thread.started", "thread_id": "t-fail"}))
+print(json.dumps({"type": "turn.started"}))
+print(json.dumps({"type": "error", "message": "x" * 400}))
+print(json.dumps({"type": "turn.failed", "error": {"message": "rate limit exceeded"}}))
+sys.exit(1)
+""")
+        w42b = _mk_fixture(root, "t42b", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        c42b = _mk_config(root, "t42b", [str(impl_ok), str(root / "cnt42b"), "{prompt}"], [str(rev_codex_fail)])
+        r42b = _run("review-plan", "--repo", str(w42b), "--config", str(c42b), env=git_env)
+
+        _, _, pi_aborted_err = rl_mod._parse_cli_output_detail(
+            json.dumps({"type": "agent_settled", "aborted": True}) + "\n"
+        )
+        check("42-pi-stopreason-failure-and-codex-turn-failed-fail-closed",
+              r42a.returncode == 4 and "stopReason=length" in r42a.stderr
+              and r42b.returncode == 4 and "rate limit exceeded" in r42b.stderr
+              and bool(pi_aborted_err and "aborted" in pi_aborted_err),
+              f"r42a={r42a.returncode}/{r42a.stderr!r} r42b={r42b.returncode}/{r42b.stderr!r} ab={pi_aborted_err!r}")
+
+        # 43. Mixed/custom JSON falls back to raw stdout; unhashable type / huge int cost never raise
+        mixed_codex = "\n".join([
+            json.dumps({"custom": "unrelated"}),
+            json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+        ]) + "\n"
+        mc_txt, mc_u = rl_mod.parse_cli_output(mixed_codex)
+        mc_v, _ = rl_mod.parse_verdict(mc_txt, mode="code")
+
+        bare_result = json.dumps({"type": "result", "result": "VERDICT: ACCEPT | CAUSE: none"})
+        br_txt, br_u = rl_mod.parse_cli_output(bare_result)
+        br_v, _ = rl_mod.parse_verdict(br_txt, mode="code")
+
+        custom_claude = json.dumps({"type": "result", "subtype": "database", "result": "VERDICT: ACCEPT | CAUSE: none", "usage": {"output_tokens": 2}})
+        cc43_txt, cc43_u = rl_mod.parse_cli_output(custom_claude)
+        cc43_v, _ = rl_mod.parse_verdict(cc43_txt, mode="code")
+
+        custom_agy = json.dumps({"status": "SUCCESS", "response": "VERDICT: ACCEPT | CAUSE: none"})
+        ca43_txt, ca43_u = rl_mod.parse_cli_output(custom_agy)
+        ca43_v, _ = rl_mod.parse_verdict(ca43_txt, mode="code")
+
+        custom_agy_pending = json.dumps({"status": "PENDING", "duration_seconds": 0.1, "response": "VERDICT: ACCEPT | CAUSE: none"})
+        cap43_txt, cap43_u = rl_mod.parse_cli_output(custom_agy_pending)
+        cap43_v, _ = rl_mod.parse_verdict(cap43_txt, mode="code")
+
+        unhash_raw = json.dumps({"type": [], "result": "x"})
+        uh_txt, uh_u = rl_mod.parse_cli_output(unhash_raw)
+        huge_cost_raw = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "total_cost_usd": 10**400,
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 5},
+        })
+        hc_txt, hc_u = rl_mod.parse_cli_output(huge_cost_raw)
+        check("43-mixed-custom-json-and-unhashable-overflow-safe-fallback",
+              (mc_txt, mc_u) == (mixed_codex, None) and mc_v is None
+              and (br_txt, br_u) == (bare_result, None) and br_v is None
+              and (cc43_txt, cc43_u) == (custom_claude, None) and cc43_v is None
+              and (ca43_txt, ca43_u) == (custom_agy, None) and ca43_v is None
+              and (cap43_txt, cap43_u) == (custom_agy_pending, None) and cap43_v is None
+              and (uh_txt, uh_u) == (unhash_raw, None)
+              and hc_txt == "OK" and hc_u is not None and hc_u["cost_usd"] is None and hc_u["total_tokens"] == 15,
+              f"mc={(mc_u, mc_v)} br={(br_u, br_v)} cc43={(cc43_u, cc43_v)} ca43={(ca43_u, ca43_v)} cap43={(cap43_u, cap43_v)} uh={(uh_txt, uh_u)} hc={(hc_txt, hc_u)}")
+
+        # 44. Pi text-block newline joining, interrupted turns, multi-cycle retries, and stale-ACCEPT prevention on empty/partial agent_end
+        pi_blocks_ok = json.dumps({"type": "agent_end", "messages": [{
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"},
+                {"type": "text", "text": "Evidence checked."},
+            ],
+            "usage": {"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 5, "totalTokens": 15},
+        }]})
+        pb_txt, _ = rl_mod.parse_cli_output(pi_blocks_ok)
+        pb_v, _ = rl_mod.parse_verdict(pb_txt, mode="code")
+
+        pi_blocks_split = json.dumps({"type": "agent_end", "messages": [{
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "VERDICT: ACCEPT"},
+                {"type": "text", "text": " | CAUSE: none"},
+            ],
+            "usage": {"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 5, "totalTokens": 15},
+        }]})
+        ps_txt, _ = rl_mod.parse_cli_output(pi_blocks_split)
+        ps_v, _ = rl_mod.parse_verdict(ps_txt, mode="code")
+
+        pi_ma = {"role": "assistant", "content": [{"type": "text", "text": "Part A"}], "usage": {"input": 100, "cacheRead": 0, "cacheWrite": 0, "output": 10, "totalTokens": 110, "cost": {"total": 0.01}}}
+        pi_mb = {"role": "assistant", "content": [{"type": "text", "text": "Part B"}], "usage": {"input": 200, "cacheRead": 0, "cacheWrite": 0, "output": 20, "totalTokens": 220, "cost": {"total": 0.02}}}
+        pi_interrupted = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_ma}),
+            json.dumps({"type": "turn_end", "message": pi_ma, "toolResults": []}),
+            json.dumps({"type": "message_end", "message": pi_mb}),
+        ])
+        pi_int_txt, pi_int_u = rl_mod.parse_cli_output(pi_interrupted)
+
+        pi_retry = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_ma]}),
+            json.dumps({"type": "agent_end", "messages": [pi_mb]}),
+        ])
+        pi_ret_txt, pi_ret_u = rl_mod.parse_cli_output(pi_retry)
+
+        pi_accept_m = {"role": "assistant", "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"}], "stopReason": "stop", "usage": {"input": 50, "cacheRead": 0, "cacheWrite": 0, "output": 5, "totalTokens": 55}}
+        pi_err_m = {"role": "assistant", "content": [{"type": "text", "text": ""}], "stopReason": "error", "errorMessage": "provider crashed", "usage": {"input": 60, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 60}}
+        pi_stale_accept = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_accept_m]}),
+            json.dumps({"type": "message_end", "message": pi_err_m}),
+            json.dumps({"type": "agent_end", "messages": []}),
+        ])
+        pi_sa_txt, pi_sa_u, pi_sa_err = rl_mod._parse_cli_output_detail(pi_stale_accept)
+
+        pi_partial_end = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_accept_m}),
+            json.dumps({"type": "message_end", "message": pi_err_m}),
+            json.dumps({"type": "agent_end", "messages": [pi_err_m]}),
+        ])
+        pi_pe_txt, pi_pe_u, pi_pe_err = rl_mod._parse_cli_output_detail(pi_partial_end)
+
+        pi_overlap_summary = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_err_m}),
+            json.dumps({"type": "agent_end", "messages": [pi_accept_m, pi_err_m]}),
+        ])
+        pi_os_txt, pi_os_u, pi_os_err = rl_mod._parse_cli_output_detail(pi_overlap_summary)
+
+        pi_work_m = {"role": "assistant", "content": [{"type": "text", "text": "Working"}], "stopReason": "toolUse", "timestamp": 100, "usage": {"input": 8, "cacheRead": 0, "cacheWrite": 0, "output": 2, "totalTokens": 10}}
+        pi_acc_ts = dict(pi_accept_m, timestamp=101)
+        pi_err_ts = dict(pi_err_m, timestamp=102)
+        pi_suffix_replay = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_work_m, pi_acc_ts]}),
+            json.dumps({"type": "message_end", "message": pi_err_ts}),
+            json.dumps({"type": "agent_end", "messages": [pi_acc_ts]}),
+        ])
+        pi_sr_txt, pi_sr_u, pi_sr_err = rl_mod._parse_cli_output_detail(pi_suffix_replay)
+
+        pi_partial_ts = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_work_m}),
+            json.dumps({"type": "message_end", "message": pi_acc_ts}),
+            json.dumps({"type": "agent_end", "messages": [pi_work_m, pi_err_ts]}),
+        ])
+        pi_pts_txt, pi_pts_u, pi_pts_err = rl_mod._parse_cli_output_detail(pi_partial_ts)
+
+        pi_disjoint_ts = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_work_m}),
+            json.dumps({"type": "message_end", "message": pi_err_ts}),
+            json.dumps({"type": "agent_end", "messages": [pi_acc_ts]}),
+        ])
+        pi_dts_txt, pi_dts_u, pi_dts_err = rl_mod._parse_cli_output_detail(pi_disjoint_ts)
+
+        pi_tooluse_open_msg = "\n".join([
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "message_start"}),
+            json.dumps({"type": "message_end", "message": dict(pi_accept_m, stopReason="toolUse")}),
+            json.dumps({"type": "turn_end", "message": dict(pi_accept_m, stopReason="toolUse"), "toolResults": []}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "message_start"}),
+        ])
+        pi_tu_txt, pi_tu_u, pi_tu_err = rl_mod._parse_cli_output_detail(pi_tooluse_open_msg)
+
+        pi_open_agent = "\n".join([
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "message_end", "message": pi_accept_m}),
+            json.dumps({"type": "turn_end", "message": pi_accept_m, "toolResults": []}),
+        ])
+        pi_oa_txt, _, pi_oa_err = rl_mod._parse_cli_output_detail(pi_open_agent)
+
+        pi_overlap_tools = "\n".join([
+            json.dumps({"type": "tool_execution_start", "toolCallId": "a"}),
+            json.dumps({"type": "tool_execution_start", "toolCallId": "b"}),
+            json.dumps({"type": "tool_execution_end", "toolCallId": "a"}),
+        ])
+        pi_ot_txt, _, pi_ot_err = rl_mod._parse_cli_output_detail(pi_overlap_tools)
+
+        pi_acc_100 = dict(pi_accept_m, timestamp=100)
+        pi_tu_101 = dict(pi_work_m, stopReason="toolUse", timestamp=101)
+        pi_summary_replay = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_tu_101]}),
+            json.dumps({"type": "agent_end", "messages": [pi_acc_100, pi_tu_101]}),
+        ])
+        pi_srep_txt, pi_srep_u, pi_srep_err = rl_mod._parse_cli_output_detail(pi_summary_replay)
+
+        pi_empty_final_cycle = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_accept_m]}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "agent_end", "messages": []}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        pi_efc_txt, pi_efc_u, pi_efc_err = rl_mod._parse_cli_output_detail(pi_empty_final_cycle)
+        pi_efc_v, _ = rl_mod.parse_verdict(pi_efc_txt, "plan")
+
+        pi_same_ts_a = {"role": "assistant", "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"}], "stopReason": "stop", "timestamp": 200, "usage": {"input": 8, "cacheRead": 0, "cacheWrite": 0, "output": 2, "totalTokens": 10}}
+        pi_same_ts_e = {"role": "assistant", "content": [{"type": "text", "text": ""}], "stopReason": "error", "errorMessage": "provider failed", "timestamp": 200, "usage": {"input": 5, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 5}}
+        pi_same_ts_cum = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_same_ts_a]}),
+            json.dumps({"type": "agent_end", "messages": [pi_same_ts_a, pi_same_ts_e]}),
+        ])
+        pi_stc_txt, pi_stc_u, pi_stc_err = rl_mod._parse_cli_output_detail(pi_same_ts_cum)
+
+        pi_csr_a = dict(pi_same_ts_a, timestamp=100)
+        pi_csr_e = dict(pi_same_ts_e, timestamp=101)
+        pi_cross_summary_msg = "\n".join([
+            json.dumps({"type": "agent_end", "messages": [pi_csr_e]}),
+            json.dumps({"type": "message_end", "message": pi_csr_a}),
+            json.dumps({"type": "agent_end", "messages": [pi_csr_a, pi_csr_e]}),
+        ])
+        pi_csm_txt, pi_csm_u, pi_csm_err = rl_mod._parse_cli_output_detail(pi_cross_summary_msg)
+
+        pi_empty_after_interrupted = "\n".join([
+            json.dumps({"type": "message_end", "message": pi_same_ts_a}),
+            json.dumps({"type": "turn_end", "message": pi_same_ts_a, "toolResults": []}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "agent_end", "messages": []}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        pi_eai_txt, pi_eai_u, pi_eai_err = rl_mod._parse_cli_output_detail(pi_empty_after_interrupted)
+        pi_eai_v, _ = rl_mod.parse_verdict(pi_eai_txt, "plan")
+        check("44-pi-text-block-newlines-retries-and-interrupted-turns",
+              pb_txt == "VERDICT: ACCEPT | CAUSE: none\nEvidence checked." and pb_v == "ACCEPT"
+              and ps_v is None
+              and pi_int_txt == "Part B" and pi_int_u["total_tokens"] == 330 and pi_int_u["cost_usd"] == 0.03
+              and pi_ret_txt == "Part B" and pi_ret_u["total_tokens"] == 330 and pi_ret_u["cost_usd"] == 0.03
+              and pi_sa_txt == "" and pi_sa_u is not None and pi_sa_u["total_tokens"] == 115
+              and bool(pi_sa_err and "stopReason=error" in pi_sa_err)
+              and pi_pe_txt == "" and pi_pe_u is not None and pi_pe_u["total_tokens"] == 115
+              and bool(pi_pe_err and "stopReason=error" in pi_pe_err)
+              and pi_os_txt == "" and pi_os_u is not None and pi_os_u["total_tokens"] == 115
+              and bool(pi_os_err and "stopReason=error" in pi_os_err)
+              and pi_sr_txt == "" and pi_sr_u is not None and pi_sr_u["total_tokens"] == 125
+              and bool(pi_sr_err and "stopReason=error" in pi_sr_err)
+              and pi_pts_txt == "" and pi_pts_u is not None and pi_pts_u["total_tokens"] == 125
+              and bool(pi_pts_err and "stopReason=error" in pi_pts_err)
+              and pi_dts_txt == "" and pi_dts_u is not None and pi_dts_u["total_tokens"] == 125
+              and bool(pi_dts_err and "stopReason=error" in pi_dts_err)
+              and pi_tu_txt == "" and pi_tu_u is None and bool(pi_tu_err and "toolUse" in pi_tu_err)
+              and pi_oa_txt == "" and bool(pi_oa_err and "incomplete stream" in pi_oa_err)
+              and pi_ot_txt == "" and bool(pi_ot_err and "tool_execution_start" in pi_ot_err)
+              and pi_srep_txt == "" and pi_srep_u is not None and pi_srep_u["total_tokens"] == 65
+              and bool(pi_srep_err and "stopReason=toolUse" in pi_srep_err)
+              and pi_efc_txt == "" and pi_efc_v is None and pi_efc_u is not None and pi_efc_u["total_tokens"] == 55 and pi_efc_err is None
+              and pi_stc_txt == "" and pi_stc_u is not None and pi_stc_u["total_tokens"] == 15
+              and bool(pi_stc_err and "stopReason=error" in pi_stc_err)
+              and pi_csm_txt == "" and pi_csm_u is not None and pi_csm_u["total_tokens"] == 15
+              and bool(pi_csm_err and "stopReason=error" in pi_csm_err)
+              and pi_eai_txt == "" and pi_eai_v is None and pi_eai_u is not None and pi_eai_u["total_tokens"] == 10 and pi_eai_err is None,
+              f"pb={(pb_txt, pb_v)} ps_v={ps_v} int={(pi_int_txt, pi_int_u)} ret={(pi_ret_txt, pi_ret_u)} sa={(pi_sa_txt, pi_sa_u, pi_sa_err)} pe={(pi_pe_txt, pi_pe_u, pi_pe_err)} os={(pi_os_txt, pi_os_u, pi_os_err)} sr={(pi_sr_txt, pi_sr_u, pi_sr_err)} pts={(pi_pts_txt, pi_pts_u, pi_pts_err)} dts={(pi_dts_txt, pi_dts_u, pi_dts_err)} tu={(pi_tu_txt, pi_tu_u, pi_tu_err)} oa={(pi_oa_txt, pi_oa_err)} ot={(pi_ot_txt, pi_ot_err)} srep={(pi_srep_txt, pi_srep_u, pi_srep_err)} efc={(pi_efc_txt, pi_efc_v, pi_efc_u, pi_efc_err)} stc={(pi_stc_txt, pi_stc_u, pi_stc_err)} csm={(pi_csm_txt, pi_csm_u, pi_csm_err)} eai={(pi_eai_txt, pi_eai_v, pi_eai_u, pi_eai_err)}")
+
+        # 45. Codex cumulative turn.completed (incl. stale null, interrupted/open turn, abbreviated turns, transient reconnect error), literal U+2028/U+2029, agy stream-json & incomplete stream & cost-only, claude verbose array
+        codex_cum = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-1"}, ensure_ascii=False),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 10}}, ensure_ascii=False),
+            json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none\nLine with \u2028 and \u2029 seps"}}, ensure_ascii=False),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 140, "output_tokens": 20}}, ensure_ascii=False),
+        ])
+        has_literal_unicode_seps = ("\u2028" in codex_cum and "\u2029" in codex_cum)
+        cc_txt, cc_u = rl_mod.parse_cli_output(codex_cum)
+
+        codex_stale_null = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-2"}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 40, "output_tokens": 2}}),
+            json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "OK"}}),
+            json.dumps({"type": "turn.completed", "usage": None}),
+        ])
+        csn_txt, csn_u = rl_mod.parse_cli_output(codex_stale_null)
+
+        codex_interrupted_turn = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-3"}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 8, "output_tokens": 2}}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "item.started", "item": {"id": "i3", "type": "command_execution", "status": "in_progress"}}),
+        ])
+        cit_txt, cit_u, cit_err = rl_mod._parse_cli_output_detail(codex_interrupted_turn)
+
+        codex_abbreviated_eof = json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}})
+        _, cae_u, cae_err = rl_mod._parse_cli_output_detail(codex_abbreviated_eof)
+
+        codex_abbrev_turn2_done = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 40, "output_tokens": 10}}),
+            json.dumps({"type": "item.completed", "item": {"id": "i2", "type": "command_execution", "status": "completed"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 10}}),
+        ])
+        cat2_txt, cat2_u, cat2_err = rl_mod._parse_cli_output_detail(codex_abbrev_turn2_done)
+
+        codex_abbrev_turn2_eof = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 40, "output_tokens": 10}}),
+            json.dumps({"type": "item.completed", "item": {"id": "i2", "type": "command_execution", "status": "completed"}}),
+        ])
+        cat2e_txt, cat2e_u, cat2e_err = rl_mod._parse_cli_output_detail(codex_abbrev_turn2_eof)
+
+        codex_reconnect_ok = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-4"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "error", "message": "Reconnecting... 1/5"}),
+            json.dumps({"type": "item.completed", "item": {"id": "i3", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 40, "output_tokens": 10}}),
+        ])
+        cro_txt, cro_u, cro_err = rl_mod._parse_cli_output_detail(codex_reconnect_ok)
+
+        codex_trailing_empty_err = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "th-5"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"id": "i4", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 40, "output_tokens": 10}}),
+            json.dumps({"type": "error", "message": ""}),
+        ])
+        _, _, ctee_err = rl_mod._parse_cli_output_detail(codex_trailing_empty_err)
+
+        agy_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "c-stream"}),
+            json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "c-stream", "status": "SUCCESS", "response": "VERDICT: ACCEPT | CAUSE: none\n",
+                "duration_seconds": 5.1, "num_turns": 1,
+                "usage": {"input_tokens": 2059, "output_tokens": 1615, "thinking_tokens": 1613, "cache_read_tokens": 14893, "total_tokens": 3674},
+            }}),
+        ])
+        as_txt, as_u = rl_mod.parse_cli_output(agy_stream)
+
+        agy_incomplete_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "c-open"}),
+            json.dumps({"event": "step_update", "step_update": {"state": "RUNNING", "step_type": "agent_response"}}),
+        ])
+        ais_txt, ais_u, ais_err = rl_mod._parse_cli_output_detail(agy_incomplete_stream)
+
+        agy_custom_result = json.dumps({"event": "result", "result": {"rows": [1, 2]}})
+        acr_txt, acr_u, acr_err = rl_mod._parse_cli_output_detail(agy_custom_result)
+
+        agy_cost_only = json.dumps({"conversation_id": "c-cost", "status": "SUCCESS", "response": "OK", "cost_usd": 0.05})
+        aco_txt, aco_u, aco_err = rl_mod._parse_cli_output_detail(agy_cost_only)
+
+        claude_arr = json.dumps([
+            {"type": "system", "subtype": "init", "session_id": "s-arr"},
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "OK"}]}},
+            {"type": "result", "subtype": "success", "is_error": False, "result": "VERDICT: ACCEPT | CAUSE: none", "total_cost_usd": 0.04, "usage": {"input_tokens": 50, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 0, "output_tokens": 5}},
+        ])
+        ca_txt, ca_u = rl_mod.parse_cli_output(claude_arr)
+        check("45-codex-cumulative-turn-usage-and-u2028-plus-agy-stream-claude-array",
+              has_literal_unicode_seps
+              and cc_txt == "VERDICT: ACCEPT | CAUSE: none\nLine with \u2028 and \u2029 seps"
+              and cc_u["input_tokens"] == 140 and cc_u["output_tokens"] == 20 and cc_u["total_tokens"] == 160
+              and csn_txt == "OK" and csn_u is None
+              and cit_txt == "VERDICT: ACCEPT | CAUSE: none" and cit_u is None and bool(cit_err and "incomplete turn" in cit_err)
+              and cae_u is None and bool(cae_err and "incomplete turn" in cae_err)
+              and cat2_txt == "" and cat2_u["total_tokens"] == 60 and cat2_err is None
+              and cat2e_txt == "" and cat2e_u is None and bool(cat2e_err and "incomplete turn" in cat2e_err)
+              and cro_txt == "VERDICT: ACCEPT | CAUSE: none" and cro_u["total_tokens"] == 50 and cro_err is None
+              and bool(ctee_err and "codex error" in ctee_err)
+              and as_txt == "VERDICT: ACCEPT | CAUSE: none\n"
+              and as_u == {"input_tokens": 2059, "cached_input_tokens": 14893, "output_tokens": 1615, "reasoning_tokens": 1613, "total_tokens": 3674, "cost_usd": None, "source": "agy_json"}
+              and ais_txt == "" and ais_u is None and bool(ais_err and "incomplete stream" in ais_err)
+              and (acr_txt, acr_u, acr_err) == (agy_custom_result, None, None)
+              and aco_txt == "OK" and aco_err is None
+              and aco_u == {"input_tokens": None, "cached_input_tokens": None, "output_tokens": None, "reasoning_tokens": None, "total_tokens": None, "cost_usd": 0.05, "source": "agy_json"}
+              and ca_txt == "VERDICT: ACCEPT | CAUSE: none"
+              and ca_u["input_tokens"] == 60 and ca_u["total_tokens"] == 65 and ca_u["cost_usd"] == 0.04,
+              f"lits={has_literal_unicode_seps} cc={(cc_txt, cc_u)} csn={(csn_txt, csn_u)} cit={(cit_txt, cit_u, cit_err)} cae={(cae_u, cae_err)} cat2={(cat2_txt, cat2_u, cat2_err)} cat2e={(cat2e_txt, cat2e_u, cat2e_err)} cro={(cro_txt, cro_u, cro_err)} ctee={ctee_err!r} as={(as_txt, as_u)} ais={(ais_txt, ais_u, ais_err)} acr={(acr_txt, acr_u, acr_err)} aco={(aco_txt, aco_u, aco_err)} ca={(ca_txt, ca_u)}")
+
+        # 46. Missing/null input or cache components stay null, and Claude modelUsage rejects partial null models
+        cl_partial = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "usage": {"cache_read_input_tokens": 20, "output_tokens": 7},
+        })
+        _, clp_u = rl_mod.parse_cli_output(cl_partial)
+
+        cl_missing_cache = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 3, "output_tokens": 2},
+        })
+        _, clmc_u = rl_mod.parse_cli_output(cl_missing_cache)
+
+        pi_partial = json.dumps({
+            "type": "agent_end",
+            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "OK"}], "usage": {"cacheRead": 20, "output": 7}}],
+        })
+        _, pip_u = rl_mod.parse_cli_output(pi_partial)
+
+        pi_missing_cache = json.dumps({
+            "type": "agent_end",
+            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "OK"}], "usage": {"input": 10, "cacheWrite": 3, "output": 2}}],
+        })
+        _, pimc_u = rl_mod.parse_cli_output(pi_missing_cache)
+
+        cl_model_only = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "modelUsage": {
+                "sonnet": {"inputTokens": 100, "cacheReadInputTokens": 40, "cacheCreationInputTokens": 10, "outputTokens": 25, "thinkingTokens": 5, "costUSD": 0.02}
+            },
+        })
+        _, clm_u = rl_mod.parse_cli_output(cl_model_only)
+
+        cl_model_null = json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": "OK",
+            "modelUsage": {
+                "sonnet": {"inputTokens": 100, "cacheReadInputTokens": 40, "cacheCreationInputTokens": 10, "outputTokens": 25, "costUSD": 0.02},
+                "haiku": None,
+            },
+        })
+        _, clmn_u = rl_mod.parse_cli_output(cl_model_null)
+        check("46-missing-component-nullability-and-claude-modelusage-fallback",
+              clp_u == {"input_tokens": None, "cached_input_tokens": 20, "output_tokens": 7, "reasoning_tokens": None, "total_tokens": None, "cost_usd": None, "source": "claude_json"}
+              and clmc_u == {"input_tokens": None, "cached_input_tokens": None, "output_tokens": 2, "reasoning_tokens": None, "total_tokens": None, "cost_usd": None, "source": "claude_json"}
+              and pip_u == {"input_tokens": None, "cached_input_tokens": 20, "output_tokens": 7, "reasoning_tokens": None, "total_tokens": None, "cost_usd": None, "source": "pi_json"}
+              and pimc_u == {"input_tokens": None, "cached_input_tokens": None, "output_tokens": 2, "reasoning_tokens": None, "total_tokens": None, "cost_usd": None, "source": "pi_json"}
+              and clm_u == {"input_tokens": 150, "cached_input_tokens": 40, "output_tokens": 25, "reasoning_tokens": 5, "total_tokens": 175, "cost_usd": 0.02, "source": "claude_json"}
+              and clmn_u is None,
+              f"clp={clp_u} clmc={clmc_u} pip={pip_u} pimc={pimc_u} clm={clm_u} clmn={clmn_u}")
+
+        # 47. Partial coverage preserves null, labels subtotal, and huge finite costs never emit non-JSON Infinity
+        mixed_invs = [
+            {"phase": "phase1", "role": "planner", "usage": {"input_tokens": 80, "cached_input_tokens": 0, "output_tokens": 20, "reasoning_tokens": 0, "total_tokens": 100, "cost_usd": 0.05, "source": "claude_json"}},
+            {"phase": "phase1", "role": "plan_review", "usage": None},
+        ]
+        sum47 = rl_mod._aggregate_usage_summary(mixed_invs)
+        line47 = rl_mod._format_usage_line(sum47)
+
+        huge_cost_invs = [
+            {"phase": "phase1", "role": "planner", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "reasoning_tokens": 0, "total_tokens": 15, "cost_usd": 1e308, "source": "claude_json"}},
+            {"phase": "phase1", "role": "plan_review", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "reasoning_tokens": 0, "total_tokens": 15, "cost_usd": 1e308, "source": "claude_json"}},
+        ]
+        sum47_inf = rl_mod._aggregate_usage_summary(huge_cost_invs)
+        strict_json_ok = True
+        try:
+            json.dumps(sum47_inf, allow_nan=False)
+        except ValueError:
+            strict_json_ok = False
+        check("47-partial-coverage-preserves-null-and-labels-subtotal",
+              sum47["overall"]["total_tokens"] is None and sum47["overall"]["cost_usd"] is None
+              and sum47["phase1"]["total_tokens"] is None
+              and sum47["roles"]["planner"]["total_tokens"] == 100 and sum47["roles"]["planner"]["cost_usd"] == 0.05
+              and sum47["roles"]["plan_review"]["total_tokens"] is None
+              and sum47["observed"]["overall"] == {"invocations": 2, "tokens_reported": 1, "total_tokens_known": 100, "cost_reported": 1, "cost_usd_known": 0.05}
+              and "total=partial(100,1/2)" in line47 and "cost=partial($0.0500,1/2)" in line47
+              and strict_json_ok and sum47_inf["overall"]["cost_usd"] is None
+              and sum47_inf["observed"]["overall"]["cost_usd_known"] is None,
+              f"sum47={sum47} line47={line47!r} inf_ok={strict_json_ok} sum47_inf={sum47_inf}")
+
+        # 48. Retrying an initial planner failure (before current.json exists) preserves the failed attempt's recorded usage
+        planner_fail_once = stubs / "planner-fail-once.py"
+        _write_exe(planner_fail_once, """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+cnt_file = Path(sys.argv[1])
+feat = sys.argv[2]
+n = int(cnt_file.read_text()) + 1 if cnt_file.exists() else 1
+cnt_file.write_text(str(n))
+if n == 1:
+    print(json.dumps({
+        "conversation_id": "conv-fail-1", "status": "SUCCESS", "response": "failed attempt",
+        "duration_seconds": 1.0, "num_turns": 1,
+        "usage": {"input_tokens": 1000, "output_tokens": 100, "thinking_tokens": 50, "cache_read_tokens": 0, "total_tokens": 1100},
+    }))
+    sys.stderr.write("transient planner error\\n")
+    sys.exit(1)
+p = Path(".pipeline") / feat / "plan.md"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(
+    f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
+    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. recovered\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "conversation_id": "conv-ok-2", "status": "SUCCESS", "response": "authored plan",
+    "duration_seconds": 2.0, "num_turns": 1,
+    "usage": {"input_tokens": 2000, "output_tokens": 200, "thinking_tokens": 80, "cache_read_tokens": 0, "total_tokens": 2200},
+}))
+""")
+        w48 = _mk_fresh_repo(root, "t48", git_env=git_env)
+        q48 = root / "q48.txt"
+        q48.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c48 = _mk_config(
+            root, "t48",
+            [str(impl_pi), str(root / "impl48"), "{prompt}"],
+            [str(rev_codex), str(q48)],
+            planner_cmd=[str(planner_fail_once), str(root / "plan48"), FEATURE, "{prompt}"],
+            planner_model="agy-frontier", impl_model="pi-impl", rev_model="codex-rev",
+        )
+        r48a = _run("run", "--repo", str(w48), "--feature", FEATURE, "--idea", "Retry initial failure", "--config", str(c48), env=git_env)
+        r48b = _run("run", "--repo", str(w48), "--feature", FEATURE, "--idea", "Retry initial failure", "--config", str(c48), env=git_env)
+        st48 = json.loads(_run("status", "--repo", str(w48), "--feature", FEATURE, "--json", env=git_env).stdout)
+        us48 = st48.get("usage_summary") or {}
+        invs48 = st48.get("invocations") or []
+        check("48-initial-planner-failure-retry-preserves-recorded-usage",
+              r48a.returncode == 4 and r48b.returncode == 0
+              and len(invs48) == 5 and invs48[0].get("rc") == 1 and invs48[0].get("role") == "planner"
+              and us48.get("roles", {}).get("planner", {}).get("total_tokens") == 3300
+              and us48.get("phase1", {}).get("total_tokens") == 13350
+              and us48.get("phase2", {}).get("total_tokens") == 15290
+              and us48.get("overall", {}).get("total_tokens") == 28640,
+              f"r48a={r48a.returncode} r48b={r48b.returncode}/{r48b.stderr} invs={len(invs48)} us48={us48}")
+
+        # 49. Repeating completed `run --background` preserves usage history (even after current.json moves to another done feature);
+        #     SIGTERM during initial planner is tracked in retry coverage
+        cur37_p = w37 / ".pipeline" / "current.json"
+        cur37_obj = json.loads(cur37_p.read_text(encoding="utf-8"))
+        cur37_obj["feature"] = "other-done-feat"
+        cur37_obj["stage"] = "done"
+        cur37_p.write_text(json.dumps(cur37_obj, indent=2) + "\n", encoding="utf-8")
+        _git(w37, "add", str(cur37_p), env=git_env)
+        _git(w37, "commit", "--quiet", "-m", "mark another feature done", env=git_env)
+
+        r49_bg = _run("run", "--repo", str(w37), "--feature", FEATURE, "--idea", "Repeat completed bg", "--config", str(c37), "--background", env=git_env)
+        st49a = {}
+        for _ in range(100):
+            r49_st = _run("status", "--repo", str(w37), "--feature", FEATURE, "--json", env=git_env)
+            if r49_st.returncode == 0:
+                st49a = json.loads(r49_st.stdout)
+                if not st49a.get("alive") and st49a.get("status") not in ("starting", "running"):
+                    break
+            time.sleep(0.05)
+
+        w49b = _mk_fresh_repo(root, "t49b", git_env=git_env)
+        pid49b = root / "planner49b.pid"
+        q49b = root / "q49b.txt"
+        q49b.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        planner_stop_then_ok = stubs / "planner-stop-then-ok.py"
+        _write_exe(planner_stop_then_ok, """#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+pid_file, cnt_file, feat = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+n = int(cnt_file.read_text()) + 1 if cnt_file.exists() else 1
+cnt_file.write_text(str(n))
+if n == 1:
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(30)
+p = Path(".pipeline") / feat / "plan.md"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(
+    f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
+    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. after stop\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "conversation_id": "conv-after-stop", "status": "SUCCESS", "response": "authored plan",
+    "duration_seconds": 1.5, "num_turns": 1,
+    "usage": {"input_tokens": 1000, "output_tokens": 200, "thinking_tokens": 50, "cache_read_tokens": 0, "total_tokens": 1200},
+}))
+""")
+        c49b = _mk_config(
+            root, "t49b",
+            [str(impl_pi), str(root / "impl49b"), "{prompt}"],
+            [str(rev_codex), str(q49b)],
+            planner_cmd=[str(planner_stop_then_ok), str(pid49b), str(root / "plan49b"), FEATURE, "{prompt}"],
+            planner_model="agy-frontier", impl_model="pi-impl", rev_model="codex-rev",
+        )
+        r49b_bg = _run("run", "--repo", str(w49b), "--feature", FEATURE, "--idea", "Stop initial planner", "--config", str(c49b), "--background", env=git_env)
+        for _ in range(60):
+            if pid49b.is_file():
+                break
+            time.sleep(0.05)
+        r49b_stop = _run("stop", "--repo", str(w49b), "--feature", FEATURE, env=git_env)
+        r49b_retry = _run("run", "--repo", str(w49b), "--feature", FEATURE, "--idea", "Stop initial planner", "--config", str(c49b), env=git_env)
+        st49b = json.loads(_run("status", "--repo", str(w49b), "--feature", FEATURE, "--json", env=git_env).stdout)
+        us49b = st49b.get("usage_summary") or {}
+        invs49b = st49b.get("invocations") or []
+        check("49-repeat-completed-run-background-preserves-usage-and-sigterm-planner-tracked",
+              r49_bg.returncode == 0 and st49a.get("status") == "accept"
+              and len(st49a.get("invocations") or []) == 8
+              and (st49a.get("usage_summary") or {}).get("overall", {}).get("total_tokens") == 86574
+              and r49b_bg.returncode == 0 and r49b_stop.returncode == 0 and r49b_retry.returncode == 0
+              and len(invs49b) == 5 and invs49b[0].get("role") == "planner" and invs49b[0].get("usage") is None
+              and us49b.get("roles", {}).get("planner", {}).get("total_tokens") is None
+              and us49b.get("observed", {}).get("roles", {}).get("planner", {}).get("invocations") == 2
+              and us49b.get("observed", {}).get("roles", {}).get("planner", {}).get("tokens_reported") == 1
+              and us49b.get("observed", {}).get("roles", {}).get("planner", {}).get("total_tokens_known") == 1200,
+              f"r49_bg={r49_bg.returncode} st49a={st49a.get('usage_summary')} r49b={(r49b_bg.returncode, r49b_stop.returncode, r49b_retry.returncode)} invs49b={invs49b} us49b={us49b}")
+
     print(f"---\n{passed}/{passed + failed} cases passed ({failed} failed)")
     return 0 if failed == 0 else 1
 

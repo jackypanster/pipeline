@@ -156,6 +156,7 @@ def _git_common_dir(repo):
 
 _ACTIVE_STATE_DIR = None
 _ACTIVE_CHILD_PROC = None
+_ACTIVE_INVOCATION = None
 
 
 def _pg_is_alive(pgid):
@@ -172,12 +173,17 @@ def _pg_is_alive(pgid):
         return False
 
 
-def _kill_pg_and_wait(pgid, grace_s=1.5):
+def _kill_pg_and_wait(pgid, grace_s=1.5, proc=None):
     """Terminate an owned process group (even after its group leader exits) and wait until gone."""
     if not isinstance(pgid, int) or pgid <= 0 or pgid == os.getpid() or pgid == os.getpgrp():
         return
 
     def _alive():
+        if proc is not None:
+            try:
+                proc.poll()
+            except Exception:
+                pass
         return _pg_is_alive(pgid) or _pid_is_alive(pgid)
 
     if not _alive():
@@ -227,15 +233,20 @@ def _install_stop_handler(state_dir):
     _ACTIVE_STATE_DIR = Path(state_dir) if state_dir else None
 
     def _on_signal(signum, _frame):
+        global _ACTIVE_INVOCATION
         proc = _ACTIVE_CHILD_PROC
         if proc is not None:
             # Always terminate the entire owned process group, even if the group leader already exited.
-            _kill_pg_and_wait(proc.pid, grace_s=1.0)
+            _kill_pg_and_wait(proc.pid, grace_s=0.8, proc=proc)
             try:
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.5)
             except Exception:
                 pass
         _record_active_child(None)
+        inv = _ACTIVE_INVOCATION
+        _ACTIVE_INVOCATION = None
+        if isinstance(inv, dict) and inv.get("state_dir") and isinstance(inv.get("idx"), int):
+            _finish_invocation_usage(inv["state_dir"], inv["idx"], None, 128 + signum, False)
         _update_run_state(
             _ACTIVE_STATE_DIR,
             status="stopped_by_user",
@@ -316,6 +327,1037 @@ def _validate_role_cfg(cfg, role_name):
     }
 
 
+USAGE_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "cost_usd",
+    "source",
+)
+USAGE_ROLES = ("planner", "plan_review", "impl", "review")
+CODEX_ALL_EVENT_TYPES = frozenset(
+    ("thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed", "error")
+)
+CODEX_PRIMARY_EVENT_TYPES = frozenset(
+    ("thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed")
+)
+PI_ALL_EVENT_TYPES = frozenset(
+    (
+        "session",
+        "agent_start",
+        "agent_end",
+        "turn_start",
+        "turn_end",
+        "message_start",
+        "message_update",
+        "message_end",
+        "tool_execution_start",
+        "tool_execution_update",
+        "tool_execution_end",
+        "auto_compaction_start",
+        "auto_compaction_end",
+        "auto_retry_start",
+        "auto_retry_end",
+        "extension_error",
+        "agent_settled",
+    )
+)
+PI_LIFECYCLE_EVENT_TYPES = frozenset(
+    ("agent_start", "agent_end", "turn_start", "turn_end", "message_start", "message_end", "agent_settled")
+)
+CLAUDE_STREAM_EVENT_TYPES = frozenset(
+    (
+        "system",
+        "assistant",
+        "user",
+        "result",
+        "stream_event",
+        "rate_limit_event",
+        "control_request",
+        "control_response",
+        "keep_alive",
+        "tool_progress",
+        "tool_use_summary",
+        "auth_status",
+    )
+)
+CLAUDE_RESULT_SUBTYPES = frozenset(
+    (
+        "success",
+        "error_max_turns",
+        "error_during_execution",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    )
+)
+AGY_KNOWN_STATUSES = frozenset(("SUCCESS", "ERROR", "FAILED", "CANCELLED", "TIMEOUT"))
+AGY_STREAM_EVENT_TYPES = frozenset(
+    ("init", "step_update", "result", "error", "permission_request", "status", "heartbeat")
+)
+
+
+JSON_WS = " \t\r\n"
+
+
+def _reject_json_constant(_val):
+    raise ValueError("non-standard JSON constant")
+
+
+def _json_loads_strict(text):
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _empty_usage(source=None):
+    return {
+        "input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "cost_usd": None,
+        "source": source,
+    }
+
+
+def _ev_str(d, key):
+    v = d.get(key) if isinstance(d, dict) else None
+    return v if isinstance(v, str) else None
+
+
+def _opt_int(val):
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return int(val)
+    return None
+
+
+def _opt_float(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(f) or f < 0:
+        return None
+    return f
+
+
+def _all_opt_ints(vals):
+    items = list(vals)
+    if not items or any(v is None for v in items):
+        return None
+    return sum(items)
+
+
+def _safe_sum_floats(vals):
+    if not vals:
+        return None
+    total = sum(vals)
+    if not math.isfinite(total):
+        return None
+    rounded = round(total, 8)
+    return rounded if math.isfinite(rounded) else None
+
+
+def _all_opt_floats(vals):
+    items = list(vals)
+    if not items or any(v is None for v in items):
+        return None
+    return _safe_sum_floats(items)
+
+
+def _has_usage_metrics(usage):
+    if not isinstance(usage, dict):
+        return False
+    return any(usage.get(k) is not None for k in USAGE_FIELDS[:-1])
+
+
+def _parse_codex_jsonl(events):
+    if not events:
+        return None
+    if not all(_ev_str(ev, "type") in CODEX_ALL_EVENT_TYPES for ev in events):
+        return None
+    if not any(_ev_str(ev, "type") in CODEX_PRIMARY_EVENT_TYPES for ev in events):
+        return None
+
+    agent_texts = []
+    thread_usages = []
+    has_thread_turn = False
+    turn_open = False
+    current_thread_usage = None
+    turn_failed_errors = []
+    trailing_errors = []
+
+    for ev in events:
+        etype = _ev_str(ev, "type")
+        if etype == "thread.started":
+            if has_thread_turn:
+                thread_usages.append(current_thread_usage)
+                has_thread_turn = False
+                current_thread_usage = None
+            agent_texts = []
+            turn_open = False
+        elif etype == "turn.started":
+            agent_texts = []
+            # Starting a new turn invalidates any earlier cumulative snapshot until this turn completes.
+            has_thread_turn = True
+            turn_open = True
+            current_thread_usage = None
+        elif etype in ("item.started", "item.updated", "item.completed"):
+            if not turn_open:
+                # Implicit turn boundary after a prior completed turn: clear stale text and cumulative usage.
+                agent_texts = []
+                has_thread_turn = True
+                current_thread_usage = None
+                turn_open = True
+            if etype == "item.completed":
+                item = ev.get("item")
+                if isinstance(item, dict) and _ev_str(item, "type") == "agent_message" and isinstance(item.get("text"), str):
+                    agent_texts.append(item["text"])
+        elif etype == "turn.completed":
+            # Codex 0.172+ populates turn.completed.usage from cumulative thread totals;
+            # overwrite on EVERY turn.completed (including usage=null) so stale snapshots are invalidated.
+            # Transient generic error events (e.g. "Reconnecting... 1/5") preceding a completed turn are not fatal.
+            has_thread_turn = True
+            turn_open = False
+            current_thread_usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else None
+            trailing_errors = []
+        elif etype == "turn.failed":
+            has_thread_turn = True
+            turn_open = False
+            current_thread_usage = None
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"].strip():
+                turn_failed_errors.append(f"codex turn.failed: {err_obj['message'].strip()}")
+            elif isinstance(err_obj, str) and err_obj.strip():
+                turn_failed_errors.append(f"codex turn.failed: {err_obj.strip()}")
+            else:
+                turn_failed_errors.append("codex turn.failed")
+        elif etype == "error":
+            emsg = ev.get("message")
+            if isinstance(emsg, str) and emsg.strip():
+                trailing_errors.append(f"codex error: {emsg.strip()}")
+            else:
+                trailing_errors.append("codex error")
+
+    if has_thread_turn:
+        thread_usages.append(current_thread_usage)
+    if turn_open:
+        trailing_errors.append("codex incomplete turn (missing turn.completed)")
+
+    text = agent_texts[-1] if agent_texts else ""
+    cli_errors = turn_failed_errors + trailing_errors
+    cli_error = "; ".join(cli_errors)[:300] if cli_errors else None
+    if not thread_usages or any(u is None for u in thread_usages):
+        return text, None, cli_error
+
+    inputs, cacheds, outputs, reasonings, totals = [], [], [], [], []
+    for u in thread_usages:
+        inp = _opt_int(u.get("input_tokens"))
+        cached = _opt_int(u.get("cached_input_tokens"))
+        out = _opt_int(u.get("output_tokens"))
+        reas = _opt_int(u.get("reasoning_output_tokens"))
+        if reas is None:
+            reas = _opt_int(u.get("reasoning_tokens"))
+        tot = _opt_int(u.get("total_tokens"))
+        if tot is None and inp is not None and out is not None:
+            tot = inp + out
+        inputs.append(inp)
+        cacheds.append(cached)
+        outputs.append(out)
+        reasonings.append(reas)
+        totals.append(tot)
+
+    usage = {
+        "input_tokens": _all_opt_ints(inputs),
+        "cached_input_tokens": _all_opt_ints(cacheds),
+        "output_tokens": _all_opt_ints(outputs),
+        "reasoning_tokens": _all_opt_ints(reasonings),
+        "total_tokens": _all_opt_ints(totals),
+        "cost_usd": None,
+        "source": "codex_json",
+    }
+    return text, (usage if _has_usage_metrics(usage) else None), cli_error
+
+
+def _extract_claude_result(obj):
+    if not isinstance(obj, dict) or _ev_str(obj, "type") != "result":
+        return None
+    u_raw = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+    model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else None
+    model_entries = list(model_usage.values()) if model_usage else []
+    # Never silently drop models with null/non-dict usage in modelUsage fallback.
+    model_dicts = model_entries if (model_entries and all(isinstance(m, dict) for m in model_entries)) else []
+
+    subtype = _ev_str(obj, "subtype")
+    if "subtype" in obj and subtype not in CLAUDE_RESULT_SUBTYPES:
+        return None
+    has_claude_usage = (
+        u_raw is not None
+        and any(k in u_raw for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    )
+    has_claude_model_usage = bool(model_dicts) and any(
+        any(k in m for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "costUSD"))
+        for m in model_dicts
+    )
+    has_cost = "total_cost_usd" in obj and (
+        obj.get("total_cost_usd") is None
+        or (isinstance(obj.get("total_cost_usd"), (int, float)) and not isinstance(obj.get("total_cost_usd"), bool))
+    )
+    has_known_subtype = subtype in CLAUDE_RESULT_SUBTYPES
+    has_secondary_signal = (
+        isinstance(obj.get("is_error"), bool)
+        or isinstance(obj.get("session_id"), str)
+        or has_cost
+        or has_claude_usage
+        or has_claude_model_usage
+    )
+    if not (has_known_subtype and has_secondary_signal):
+        return None
+
+    text = obj.get("result") if isinstance(obj.get("result"), str) else ""
+    cli_error = None
+    if obj.get("is_error") is True:
+        detail = text.strip() or subtype or "error"
+        cli_error = f"claude is_error=true: {detail[:200]}"
+
+    u = u_raw or {}
+    raw_in = _opt_int(u.get("input_tokens"))
+    cache_read = _opt_int(u.get("cache_read_input_tokens"))
+    cache_create = _opt_int(u.get("cache_creation_input_tokens"))
+    out = _opt_int(u.get("output_tokens"))
+
+    if raw_in is None and model_dicts:
+        raw_in = _all_opt_ints(_opt_int(m.get("inputTokens")) for m in model_dicts)
+    if cache_read is None and model_dicts:
+        cache_read = _all_opt_ints(_opt_int(m.get("cacheReadInputTokens")) for m in model_dicts)
+    if cache_create is None and model_dicts:
+        cache_create = _all_opt_ints(_opt_int(m.get("cacheCreationInputTokens")) for m in model_dicts)
+    if out is None and model_dicts:
+        out = _all_opt_ints(_opt_int(m.get("outputTokens")) for m in model_dicts)
+
+    # Require ALL input components (uncached + cache_read + cache_create) to be known before
+    # reporting inclusive input_tokens (never substitute 0 for missing/null cache components).
+    if raw_in is not None and cache_read is not None and cache_create is not None:
+        inp = raw_in + cache_read + cache_create
+    else:
+        inp = None
+
+    out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+    reas = _opt_int(out_details.get("thinking_tokens"))
+    if reas is None and model_dicts:
+        reas = _all_opt_ints(_opt_int(m.get("thinkingTokens")) for m in model_dicts)
+
+    tot = _opt_int(u.get("total_tokens"))
+    if tot is None and inp is not None and out is not None:
+        tot = inp + out
+
+    cost = _opt_float(obj.get("total_cost_usd"))
+    if cost is None and model_dicts:
+        cost = _all_opt_floats(_opt_float(m.get("costUSD")) for m in model_dicts)
+
+    usage = {
+        "input_tokens": inp,
+        "cached_input_tokens": cache_read,
+        "output_tokens": out,
+        "reasoning_tokens": reas,
+        "total_tokens": tot,
+        "cost_usd": cost,
+        "source": "claude_json",
+    }
+    return text, (usage if _has_usage_metrics(usage) else None), cli_error
+
+
+def _parse_claude_events(events):
+    if not events:
+        return None
+    if not all(_ev_str(ev, "type") in CLAUDE_STREAM_EVENT_TYPES for ev in events):
+        return None
+    result_ev = None
+    for ev in events:
+        if _ev_str(ev, "type") == "result":
+            result_ev = ev
+    if result_ev is None:
+        return None
+    return _extract_claude_result(result_ev)
+
+
+def _parse_agy_json(obj):
+    if not isinstance(obj, dict):
+        return None
+    status = _ev_str(obj, "status")
+    has_response = isinstance(obj.get("response"), str)
+    is_error_status = status in ("ERROR", "FAILED", "CANCELLED", "TIMEOUT")
+    if not has_response and not (is_error_status and isinstance(obj.get("conversation_id"), str)):
+        return None
+    if "status" in obj and status not in AGY_KNOWN_STATUSES:
+        return None
+    u = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+    has_agy_usage = (
+        u is not None
+        and any(k in u for k in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"))
+    )
+    has_conv_id = isinstance(obj.get("conversation_id"), str)
+    has_turns_and_dur = (
+        isinstance(obj.get("num_turns"), int) and not isinstance(obj.get("num_turns"), bool)
+        and isinstance(obj.get("duration_seconds"), (int, float)) and not isinstance(obj.get("duration_seconds"), bool)
+    )
+    has_top_cost = _opt_float(obj.get("cost_usd")) is not None
+    # Require a known agy status plus an independent agy-specific signal (conversation_id, usage, num_turns+duration, or cost_usd).
+    if not (status in AGY_KNOWN_STATUSES and (has_conv_id or has_agy_usage or has_turns_and_dur or has_top_cost)):
+        return None
+
+    text = obj["response"] if has_response else ""
+    cli_error = None
+    if is_error_status:
+        detail = _ev_str(obj, "error") or text.strip() or status
+        cli_error = f"agy status={status}: {detail[:200]}"
+
+    u = u or {}
+    inp = _opt_int(u.get("input_tokens"))
+    cached = _opt_int(u.get("cache_read_tokens"))
+    if cached is None:
+        cached = _opt_int(u.get("cached_input_tokens"))
+    out = _opt_int(u.get("output_tokens"))
+    reas = _opt_int(u.get("thinking_tokens"))
+    if reas is None:
+        reas = _opt_int(u.get("reasoning_tokens"))
+    tot = _opt_int(u.get("total_tokens"))
+    if tot is None and inp is not None and out is not None:
+        tot = inp + out
+    cost = _opt_float(u.get("cost_usd"))
+    if cost is None:
+        cost = _opt_float(obj.get("cost_usd"))
+
+    usage = {
+        "input_tokens": inp,
+        "cached_input_tokens": cached,
+        "output_tokens": out,
+        "reasoning_tokens": reas,
+        "total_tokens": tot,
+        "cost_usd": cost,
+        "source": "agy_json",
+    }
+    return text, (usage if _has_usage_metrics(usage) else None), cli_error
+
+
+def _parse_agy_jsonl(events):
+    if not events:
+        return None
+    if not all(_ev_str(ev, "event") in AGY_STREAM_EVENT_TYPES for ev in events):
+        return None
+    if not any(_ev_str(ev, "event") in ("init", "step_update", "result") for ev in events):
+        return None
+
+    saw_result_event = False
+    has_agy_stream_shape = False
+    result_obj = None
+    cli_errors = []
+    for ev in events:
+        ename = _ev_str(ev, "event")
+        if ename == "init" and (isinstance(ev.get("conversation_id"), str) or isinstance(ev.get("init"), dict)):
+            has_agy_stream_shape = True
+        elif ename == "step_update" and isinstance(ev.get("step_update"), dict):
+            has_agy_stream_shape = True
+        elif ename == "result":
+            saw_result_event = True
+            if isinstance(ev.get("result"), dict):
+                result_obj = ev["result"]
+            else:
+                result_obj = None
+        elif ename == "error":
+            msg = _ev_str(ev, "message") or _ev_str(ev, "error") or "error"
+            cli_errors.append(f"agy stream error: {msg[:200]}")
+
+    if saw_result_event:
+        if result_obj is None:
+            return None
+        parsed = _parse_agy_json(result_obj)
+        if parsed is None:
+            return None
+        text, usage, rerr = parsed
+        err = rerr or ("; ".join(cli_errors)[:300] if cli_errors else None)
+        return text, usage, err
+    if not has_agy_stream_shape:
+        return None
+    if cli_errors:
+        return "", None, "; ".join(cli_errors)[:300]
+    return "", None, "agy incomplete stream (missing result)"
+
+
+def _extract_pi_msg_text(msg):
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # Pi print-mode.js renders each text block on its own line (writeRawStdout(`${content.text}\n`)).
+        parts = [
+            c["text"]
+            for c in content
+            if isinstance(c, dict) and _ev_str(c, "type") == "text" and isinstance(c.get("text"), str)
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def _pi_msg_id_key(msg):
+    if not isinstance(msg, dict):
+        return None
+    vals = []
+    for k in ("responseId", "id"):
+        v = msg.get(k)
+        if isinstance(v, str):
+            vals.append(v if v else None)
+        elif isinstance(v, int) and not isinstance(v, bool):
+            vals.append(v)
+        else:
+            vals.append(None)
+    ident = tuple(vals)
+    return ident if any(v is not None for v in ident) else None
+
+
+def _pi_msg_matches(m1, m2):
+    if m1 == m2:
+        return True
+    k1 = _pi_msg_id_key(m1)
+    return k1 is not None and k1 == _pi_msg_id_key(m2)
+
+
+def _is_valid_ts(val):
+    return (isinstance(val, int) and not isinstance(val, bool)) or (isinstance(val, float) and math.isfinite(val))
+
+
+def _sort_msgs_by_ts_if_all(msgs):
+    if len(msgs) > 1 and all(_is_valid_ts(m.get("timestamp")) for m in msgs):
+        return sorted(msgs, key=lambda m: m["timestamp"])
+    return msgs
+
+
+def _parse_pi_jsonl(events):
+    if not events:
+        return None
+    if not all(_ev_str(ev, "type") in PI_ALL_EVENT_TYPES for ev in events):
+        return None
+    has_pi_lifecycle = any(_ev_str(ev, "type") in PI_LIFECYCLE_EVENT_TYPES for ev in events)
+    has_pi_tool = any(
+        _ev_str(ev, "type") in ("tool_execution_start", "tool_execution_update", "tool_execution_end")
+        and (isinstance(ev.get("toolCallId"), str) or isinstance(ev.get("toolName"), str))
+        for ev in events
+    )
+    if not (has_pi_lifecycle or has_pi_tool):
+        return None
+
+    # Walk chronologically to deduplicate message_end/turn_end/agent_end within each cycle
+    # without dropping completed messages across retry cycles or interrupted turns.
+    completed_msgs = []
+    cycle_msgs = []
+    last_cycle_msgs = []
+    settled_aborted = False
+    agent_open = False
+    turn_open = False
+    msg_open = False
+    open_tool_ids = set()
+    open_unnamed_tools = 0
+
+    for ev in events:
+        etype = _ev_str(ev, "type")
+        if etype == "agent_start":
+            if cycle_msgs:
+                completed_msgs.extend(cycle_msgs)
+                completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
+                cycle_msgs = []
+            agent_open = True
+            last_cycle_msgs = []
+        elif etype == "turn_start":
+            turn_open = True
+        elif etype == "message_start":
+            msg_open = True
+        elif etype == "tool_execution_start":
+            tid = _ev_str(ev, "toolCallId") or _ev_str(ev, "id")
+            if tid:
+                open_tool_ids.add(tid)
+            else:
+                open_unnamed_tools += 1
+        elif etype == "tool_execution_end":
+            tid = _ev_str(ev, "toolCallId") or _ev_str(ev, "id")
+            if tid:
+                open_tool_ids.discard(tid)
+            else:
+                open_unnamed_tools = max(0, open_unnamed_tools - 1)
+        elif etype == "message_end":
+            msg_open = False
+            m = ev.get("message")
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                cycle_msgs.append(m)
+        elif etype == "turn_end":
+            turn_open = False
+            msg_open = False
+            m = ev.get("message")
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                if not cycle_msgs or cycle_msgs[-1] != m:
+                    cycle_msgs.append(m)
+        elif etype == "agent_end" and isinstance(ev.get("messages"), list):
+            agent_open = False
+            turn_open = False
+            msg_open = False
+            open_tool_ids.clear()
+            open_unnamed_tools = 0
+            end_asst = [
+                m for m in ev["messages"]
+                if isinstance(m, dict) and m.get("role") == "assistant"
+            ]
+            # Strip longest suffix of completed_msgs matching a prefix of end_asst
+            # (handles both full-history and suffix-only replays across cycles).
+            overlap_k = 0
+            for k in range(min(len(completed_msgs), len(end_asst)), 0, -1):
+                if all(_pi_msg_matches(a, b) for a, b in zip(completed_msgs[-k:], end_asst[:k])):
+                    overlap_k = k
+                    break
+            end_rem = end_asst[overlap_k:]
+            # Detect any remaining messages in end_rem that already exist in completed_msgs
+            # (by equality or explicit message ID). Messages in end_rem that precede an
+            # already-completed message are inserted BEFORE it rather than appended after it,
+            # so a summary replay like agent_end([T]) -> agent_end([A, T]) never revives older A.
+            def _find_in_completed(m):
+                for ci, cm in enumerate(completed_msgs):
+                    if _pi_msg_matches(cm, m):
+                        return ci
+                return None
+
+            prior_prefix = []
+            end_new = []
+            insert_before_idx = None
+            last_comp_overlap = -1
+            for ei, em in enumerate(end_rem):
+                ci = _find_in_completed(em)
+                if ci is not None:
+                    last_comp_overlap = ei
+                    if insert_before_idx is None:
+                        insert_before_idx = ci
+            if last_comp_overlap >= 0:
+                for ei, em in enumerate(end_rem):
+                    if _find_in_completed(em) is not None:
+                        continue
+                    if ei < last_comp_overlap:
+                        prior_prefix.append(em)
+                    else:
+                        end_new.append(em)
+                if prior_prefix:
+                    pos = insert_before_idx if insert_before_idx is not None else 0
+                    completed_msgs = completed_msgs[:pos] + prior_prefix + completed_msgs[pos:]
+            else:
+                end_new = [m for m in end_rem if _find_in_completed(m) is None]
+
+            # Deduplicate cycle_msgs against all already-covered messages in end_asst
+            # (including prior_prefix and prior completed_msgs replays) so messages are
+            # neither double-counted nor revived ahead of a terminal summary message.
+            already_covered_in_end = [
+                em for em in end_asst
+                if not any(_pi_msg_matches(em, en) for en in end_new)
+            ]
+            remaining_cycle = [
+                cm for cm in cycle_msgs
+                if not any(_pi_msg_matches(cm, em) for em in already_covered_in_end)
+            ]
+
+            # Preserve agent_end's authoritative order and timestamped chronology when merging with remaining_cycle.
+            if not end_new:
+                merged = list(remaining_cycle)
+            else:
+                overlap_pairs = []
+                for ci, cm in enumerate(remaining_cycle):
+                    for ei, em in enumerate(end_new):
+                        if _pi_msg_matches(cm, em):
+                            overlap_pairs.append((ci, ei))
+                            break
+                if not overlap_pairs:
+                    merged = list(remaining_cycle) + list(end_new)
+                else:
+                    last_ci, last_ei = overlap_pairs[-1]
+                    before = [
+                        cm for i, cm in enumerate(remaining_cycle)
+                        if i < last_ci and not any(_pi_msg_matches(cm, en) for en in end_new)
+                    ]
+                    after = [
+                        cm for i, cm in enumerate(remaining_cycle)
+                        if i > last_ci and not any(_pi_msg_matches(cm, en) for en in end_new)
+                    ]
+                    end_head = end_new[:last_ei + 1]
+                    end_tail = end_new[last_ei + 1:]
+                    merged = before + end_head + after + end_tail
+            merged = _sort_msgs_by_ts_if_all(merged)
+            completed_msgs.extend(merged)
+            completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
+            if merged and prior_prefix:
+                extra_merged = [
+                    m for m in merged
+                    if not any(_pi_msg_matches(m, em) for em in end_asst)
+                ]
+                last_cycle_msgs = _sort_msgs_by_ts_if_all(list(end_asst) + extra_merged)
+            elif merged:
+                last_cycle_msgs = list(merged)
+            elif prior_prefix:
+                last_cycle_msgs = _sort_msgs_by_ts_if_all(list(end_asst))
+            elif not end_asst:
+                last_cycle_msgs = []
+            cycle_msgs = []
+        elif etype == "agent_settled" and ev.get("aborted") is True:
+            settled_aborted = True
+
+    if cycle_msgs:
+        completed_msgs.extend(cycle_msgs)
+        completed_msgs = _sort_msgs_by_ts_if_all(completed_msgs)
+        last_cycle_msgs = _sort_msgs_by_ts_if_all(list(cycle_msgs))
+
+    open_parts = []
+    if msg_open:
+        open_parts.append("message_start")
+    if turn_open:
+        open_parts.append("turn_start")
+    if open_tool_ids or open_unnamed_tools > 0:
+        open_parts.append("tool_execution_start")
+    if agent_open:
+        open_parts.append("agent_start")
+
+    last_msg = last_cycle_msgs[-1] if last_cycle_msgs else None
+    last_sr = _ev_str(last_msg, "stopReason") if last_msg else None
+    text = "" if (open_parts or last_sr == "toolUse") else (_extract_pi_msg_text(last_msg) if last_msg else "")
+
+    cli_error = None
+    if settled_aborted:
+        cli_error = "pi agent_settled aborted=true"
+    elif last_msg and last_sr in ("error", "aborted", "length", "toolUse"):
+        emsg = _ev_str(last_msg, "errorMessage") or ""
+        cli_error = f"pi stopReason={last_sr}" + (f": {emsg[:200]}" if emsg else "")
+    elif open_parts:
+        cli_error = f"pi incomplete stream (open {', '.join(open_parts)})"
+
+    if not completed_msgs or msg_open:
+        return text, None, cli_error
+
+    msg_usages = [m.get("usage") if isinstance(m.get("usage"), dict) else None for m in completed_msgs]
+    if not any(u is not None for u in msg_usages):
+        return text, None, cli_error
+
+    inputs, cacheds, outputs, reasonings, totals, costs = [], [], [], [], [], []
+    for u in msg_usages:
+        if u is None:
+            inputs.append(None)
+            cacheds.append(None)
+            outputs.append(None)
+            reasonings.append(None)
+            totals.append(None)
+            costs.append(None)
+            continue
+        raw_in = _opt_int(u.get("input"))
+        cache_read = _opt_int(u.get("cacheRead"))
+        cache_write = _opt_int(u.get("cacheWrite"))
+        # Require ALL input components (input + cacheRead + cacheWrite) to be known before
+        # computing inclusive input_tokens (never substitute 0 for missing/null cache components).
+        if raw_in is not None and cache_read is not None and cache_write is not None:
+            inp = raw_in + cache_read + cache_write
+        else:
+            inp = None
+        out = _opt_int(u.get("output"))
+        reas = _opt_int(u.get("reasoning"))
+        tot = _opt_int(u.get("totalTokens"))
+        if tot is None and inp is not None and out is not None:
+            tot = inp + out
+        cost_raw = u.get("cost")
+        cost = _opt_float(cost_raw.get("total")) if isinstance(cost_raw, dict) else _opt_float(cost_raw)
+        inputs.append(inp)
+        cacheds.append(cache_read)
+        outputs.append(out)
+        reasonings.append(reas)
+        totals.append(tot)
+        costs.append(cost)
+
+    usage = {
+        "input_tokens": _all_opt_ints(inputs),
+        "cached_input_tokens": _all_opt_ints(cacheds),
+        "output_tokens": _all_opt_ints(outputs),
+        "reasoning_tokens": _all_opt_ints(reasonings),
+        "total_tokens": _all_opt_ints(totals),
+        "cost_usd": _all_opt_floats(costs),
+        "source": "pi_json",
+    }
+    return text, (usage if _has_usage_metrics(usage) else None), cli_error
+
+
+def _parse_cli_output_detail(raw_stdout):
+    """Parse supported CLI JSON/JSONL envelopes into (assistant_text, usage_or_None, cli_error_or_None).
+
+    Never raises; falls back cleanly to (raw_stdout, None, None) for plain-text or unrecognized outputs.
+    """
+    raw = raw_stdout if isinstance(raw_stdout, str) else ""
+    try:
+        stripped = raw.strip(JSON_WS)
+        if not stripped or stripped[0] not in ("{", "["):
+            return raw, None, None
+
+        # 1. Try single JSON document first (claude json / verbose json array / agy json).
+        try:
+            single = _json_loads_strict(stripped)
+        except Exception:
+            single = None
+
+        if isinstance(single, dict):
+            parsed = _extract_claude_result(single)
+            if parsed is not None:
+                return parsed
+            parsed = _parse_agy_json(single)
+            if parsed is not None:
+                return parsed
+            for fn in (_parse_codex_jsonl, _parse_pi_jsonl, _parse_agy_jsonl):
+                parsed = fn([single])
+                if parsed is not None:
+                    return parsed
+            return raw, None, None
+
+        if isinstance(single, list):
+            if single and all(isinstance(x, dict) for x in single):
+                parsed = _parse_claude_events(single)
+                if parsed is not None:
+                    return parsed
+            return raw, None, None
+
+        # 2. Try strict JSONL using ASCII newline splitting only (never split U+2028/U+2029 inside JSON strings).
+        events = []
+        for line in re.split(r"\r\n|\n", stripped):
+            s = line.strip(JSON_WS)
+            if not s:
+                continue
+            try:
+                obj = _json_loads_strict(s)
+            except Exception:
+                return raw, None, None
+            if not isinstance(obj, dict):
+                return raw, None, None
+            events.append(obj)
+
+        if not events:
+            return raw, None, None
+
+        for fn in (_parse_codex_jsonl, _parse_pi_jsonl, _parse_agy_jsonl, _parse_claude_events):
+            parsed = fn(events)
+            if parsed is not None:
+                return parsed
+
+        return raw, None, None
+    except Exception:
+        return raw, None, None
+
+
+def parse_cli_output(raw_stdout):
+    """Non-invasively parse supported CLI JSON/JSONL envelopes into (assistant_text, usage_or_None).
+
+    Falls back to (raw_stdout, None) for plain-text or unrecognized outputs without raising.
+    """
+    text, usage, _ = _parse_cli_output_detail(raw_stdout)
+    return text, usage
+
+
+def _aggregate_usage_bucket(records):
+    """Aggregate usage strictly: a numeric field is non-null ONLY when every invocation in the bucket reported it."""
+    if not records:
+        return _empty_usage(None)
+    usages = [r.get("usage") if isinstance(r, dict) and isinstance(r.get("usage"), dict) else None for r in records]
+    non_null_usages = [u for u in usages if u is not None]
+    if not non_null_usages:
+        return _empty_usage(None)
+    sources = sorted({u["source"] for u in non_null_usages if isinstance(u.get("source"), str) and u["source"]})
+    if not sources:
+        src = None
+    elif len(sources) == 1:
+        src = sources[0]
+    else:
+        src = "+".join(sources)
+
+    return {
+        "input_tokens": _all_opt_ints(_opt_int(u.get("input_tokens")) if u is not None else None for u in usages),
+        "cached_input_tokens": _all_opt_ints(_opt_int(u.get("cached_input_tokens")) if u is not None else None for u in usages),
+        "output_tokens": _all_opt_ints(_opt_int(u.get("output_tokens")) if u is not None else None for u in usages),
+        "reasoning_tokens": _all_opt_ints(_opt_int(u.get("reasoning_tokens")) if u is not None else None for u in usages),
+        "total_tokens": _all_opt_ints(_opt_int(u.get("total_tokens")) if u is not None else None for u in usages),
+        "cost_usd": _all_opt_floats(_opt_float(u.get("cost_usd")) if u is not None else None for u in usages),
+        "source": src,
+    }
+
+
+def _aggregate_bucket_observed(records):
+    n = len(records)
+    usages = [r.get("usage") if isinstance(r, dict) and isinstance(r.get("usage"), dict) else None for r in records]
+    tok_vals = [_opt_int(u.get("total_tokens")) for u in usages if u is not None and _opt_int(u.get("total_tokens")) is not None]
+    cost_vals = [_opt_float(u.get("cost_usd")) for u in usages if u is not None and _opt_float(u.get("cost_usd")) is not None]
+    return {
+        "invocations": n,
+        "tokens_reported": len(tok_vals),
+        "total_tokens_known": sum(tok_vals) if tok_vals else None,
+        "cost_reported": len(cost_vals),
+        "cost_usd_known": _safe_sum_floats(cost_vals),
+    }
+
+
+def _aggregate_usage_summary(invocations):
+    valid = [r for r in (invocations or []) if isinstance(r, dict)]
+    p1_recs = [r for r in valid if r.get("phase") == "phase1"]
+    p2_recs = [r for r in valid if r.get("phase") == "phase2"]
+    role_recs = {role: [r for r in valid if r.get("role") == role] for role in USAGE_ROLES}
+    return {
+        "invocations": len(valid),
+        "invocations_with_usage": sum(1 for r in valid if isinstance(r.get("usage"), dict)),
+        "overall": _aggregate_usage_bucket(valid),
+        "phase1": _aggregate_usage_bucket(p1_recs),
+        "phase2": _aggregate_usage_bucket(p2_recs),
+        "roles": {role: _aggregate_usage_bucket(role_recs[role]) for role in USAGE_ROLES},
+        "observed": {
+            "overall": _aggregate_bucket_observed(valid),
+            "phase1": _aggregate_bucket_observed(p1_recs),
+            "phase2": _aggregate_bucket_observed(p2_recs),
+            "roles": {role: _aggregate_bucket_observed(role_recs[role]) for role in USAGE_ROLES},
+        },
+        "phase2_planner_invocations": sum(
+            1 for r in valid if r.get("phase") == "phase2" and r.get("role") == "planner"
+        ),
+    }
+
+
+def _start_invocation_usage(state_dir, phase, role, model_id):
+    """Persist an in-flight invocation record before spawning the CLI so SIGTERM/SIGKILL never erases it."""
+    if not state_dir:
+        return None
+    sp = Path(state_dir) / "state.json"
+    cur = {}
+    if sp.is_file():
+        try:
+            loaded = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cur = loaded
+        except Exception:
+            cur = {}
+    invs = cur.get("invocations")
+    if not isinstance(invs, list):
+        invs = []
+    idx = len(invs)
+    invs.append(
+        {
+            "ts": _utc_now(),
+            "phase": phase,
+            "role": role,
+            "model_id": model_id,
+            "rc": None,
+            "timed_out": False,
+            "usage": None,
+        }
+    )
+    _update_run_state(
+        state_dir,
+        invocations=invs,
+        usage_summary=_aggregate_usage_summary(invs),
+    )
+    return idx
+
+
+def _finish_invocation_usage(state_dir, idx, usage, rc, timed_out):
+    if not state_dir or not isinstance(idx, int) or idx < 0:
+        return
+    sp = Path(state_dir) / "state.json"
+    cur = {}
+    if sp.is_file():
+        try:
+            loaded = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cur = loaded
+        except Exception:
+            cur = {}
+    invs = cur.get("invocations")
+    if not isinstance(invs, list) or idx >= len(invs) or not isinstance(invs[idx], dict):
+        return
+    invs[idx]["rc"] = rc
+    invs[idx]["timed_out"] = bool(timed_out)
+    invs[idx]["usage"] = usage
+    _update_run_state(
+        state_dir,
+        invocations=invs,
+        usage_summary=_aggregate_usage_summary(invs),
+    )
+
+
+def _format_cost(val):
+    if val is None:
+        return None
+    if val == 0:
+        return "$0.0000"
+    if val < 0.01:
+        s = f"{val:.6f}".rstrip("0").rstrip(".")
+        if s == "0":
+            s = f"{val:.8f}".rstrip("0").rstrip(".")
+        return f"${s}"
+    return f"${val:.4f}"
+
+
+def _format_bucket_tokens(bucket, obs):
+    tot = bucket.get("total_tokens") if isinstance(bucket, dict) else None
+    if tot is not None:
+        return str(tot)
+    if isinstance(obs, dict) and obs.get("total_tokens_known") is not None and obs.get("invocations"):
+        return f"partial({obs['total_tokens_known']},{obs.get('tokens_reported', 0)}/{obs['invocations']})"
+    return None
+
+
+def _format_usage_line(usage_summary):
+    if not isinstance(usage_summary, dict):
+        return ""
+    if int(usage_summary.get("invocations_with_usage") or 0) <= 0:
+        return ""
+    overall = usage_summary.get("overall") if isinstance(usage_summary.get("overall"), dict) else {}
+    observed = usage_summary.get("observed") if isinstance(usage_summary.get("observed"), dict) else {}
+    obs_ov = observed.get("overall") if isinstance(observed.get("overall"), dict) else {}
+
+    parts = []
+    ov_tok = _format_bucket_tokens(overall, obs_ov)
+    parts.append(f"total={ov_tok if ov_tok is not None else '-'}")
+    detail = []
+    if overall.get("input_tokens") is not None:
+        detail.append(f"in={overall['input_tokens']}")
+    if overall.get("cached_input_tokens") is not None:
+        detail.append(f"cached={overall['cached_input_tokens']}")
+    if overall.get("output_tokens") is not None:
+        detail.append(f"out={overall['output_tokens']}")
+    if overall.get("reasoning_tokens") is not None:
+        detail.append(f"reasoning={overall['reasoning_tokens']}")
+    if detail:
+        parts.append("(" + " ".join(detail) + ")")
+
+    ov_cost = _opt_float(overall.get("cost_usd"))
+    if ov_cost is not None:
+        parts.append(f"cost={_format_cost(ov_cost)}")
+    elif obs_ov.get("cost_usd_known") is not None and obs_ov.get("invocations"):
+        parts.append(
+            f"cost=partial({_format_cost(_opt_float(obs_ov['cost_usd_known']))},{obs_ov.get('cost_reported', 0)}/{obs_ov['invocations']})"
+        )
+
+    p1_tok = _format_bucket_tokens(usage_summary.get("phase1"), observed.get("phase1"))
+    p2_tok = _format_bucket_tokens(usage_summary.get("phase2"), observed.get("phase2"))
+    if p1_tok is not None:
+        parts.append(f"phase1={p1_tok}")
+    if p2_tok is not None:
+        parts.append(f"phase2={p2_tok}")
+
+    roles = usage_summary.get("roles") if isinstance(usage_summary.get("roles"), dict) else {}
+    obs_roles = observed.get("roles") if isinstance(observed.get("roles"), dict) else {}
+    role_parts = []
+    for rname in USAGE_ROLES:
+        rtok = _format_bucket_tokens(roles.get(rname), obs_roles.get(rname))
+        if rtok is not None:
+            role_parts.append(f"{rname}={rtok}")
+    if role_parts:
+        parts.append("[" + " ".join(role_parts) + "]")
+    return "USAGE " + " ".join(parts)
+
+
 def _invoke_agent(role_cfg, prompt_text, cwd):
     with tempfile.TemporaryDirectory(prefix="pipeline-prompt-") as tmpdir:
         pfile = Path(tmpdir) / "prompt.md"
@@ -325,7 +1367,31 @@ def _invoke_agent(role_cfg, prompt_text, cwd):
             for a in role_cfg["argv"]
         ]
         stdin_text = prompt_text if role_cfg["prompt_via"] == "stdin" else None
-        return _run_bounded(argv, cwd=cwd, timeout_s=role_cfg["timeout_s"], stdin_text=stdin_text)
+        rc, raw_out, err, timed_out = _run_bounded(argv, cwd=cwd, timeout_s=role_cfg["timeout_s"], stdin_text=stdin_text)
+        clean_out, usage, cli_error = _parse_cli_output_detail(raw_out)
+        if cli_error:
+            if rc == 0 and not timed_out:
+                rc = 1
+            if not err.lstrip().startswith(cli_error):
+                # Always prepend structured CLI failure diagnostic so caller [:300] slicing never truncates it away.
+                err = cli_error + ("\n" + err if err.strip() else "")
+        return rc, clean_out, err, timed_out, usage
+
+
+def _invoke_and_record(role_cfg, prompt_text, cwd, state_dir, phase, role):
+    global _ACTIVE_INVOCATION
+    idx = _start_invocation_usage(state_dir, phase, role, role_cfg["model_id"])
+    _ACTIVE_INVOCATION = (
+        {"state_dir": state_dir, "idx": idx}
+        if state_dir and idx is not None
+        else None
+    )
+    try:
+        rc, out, err, timed_out, usage = _invoke_agent(role_cfg, prompt_text, cwd=cwd)
+    finally:
+        _ACTIVE_INVOCATION = None
+    _finish_invocation_usage(state_dir, idx, usage, rc, timed_out)
+    return rc, out, err, timed_out, usage
 
 
 def _norm_model(m):
@@ -699,7 +1765,7 @@ def _ensure_worktree(repo, common_dir, trunk_branch, feature, fetch_remote=False
     return wt_dir, feat_branch
 
 
-def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push):
+def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push, state_dir=None):
     """Execute ONE Step 2 (plan-review) verdict under an already-held repo lock.
 
     Returns (rc, new_trunk_head, info_dict).
@@ -732,7 +1798,7 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
         "(ACCEPT / ACCEPT WITH NITS require CAUSE: none; REJECT requires a non-none CAUSE.)\n\n"
         f"--- BEGIN plan.md (immutable blob {plan_blob}) ---\n{plan_text}\n--- END plan.md ---\n"
     )
-    rc, out, err, timed_out = _invoke_agent(rev_cfg, prompt, cwd=repo)
+    rc, out, err, timed_out, usage = _invoke_and_record(rev_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="plan_review")
     if timed_out or rc != 0:
         _die(4, f"reviewer CLI failed (rc={rc}, timed_out={timed_out}): {err.strip()[:300]}")
 
@@ -815,6 +1881,7 @@ def cmd_review_plan(args, cfg):
         rc, _, _ = _step2_review_plan_locked(
             repo, feature, cur, cur_path, trunk, trunk_head,
             rev_cfg, impl_model, args.planner_model, args.push,
+            state_dir=_run_dir_for(repo, feature),
         )
         return rc
 
@@ -925,7 +1992,7 @@ def _ensure_remote_feature_sha(wt_dir, feat_branch, expected_sha):
         _die(4, f"remote {feat_branch} SHA mismatch after push (remote={remote_sha or '<absent>'}, expected={expected_sha})")
 
 
-def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None):
+def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None, state_dir=None):
     """Run Phase II (Step 3 <-> verify <-> Step 4) under an already-held repo lock."""
     def _emit(**kw):
         if state_cb is not None:
@@ -986,7 +2053,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             if feedback:
                 impl_prompt += f"\n--- FEEDBACK TO ADDRESS ---\n{feedback}\n"
 
-            rc, out, err, timed_out = _invoke_agent(impl_cfg, impl_prompt, cwd=wt_dir)
+            rc, out, err, timed_out, impl_usage = _invoke_and_record(impl_cfg, impl_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="impl")
             if timed_out or rc != 0:
                 cur["stage"] = "blocked"
                 _write_json(cur_path, cur)
@@ -1178,7 +2245,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                 f"--- git diff --stat {base_sha}..{after_sha} ---\n{diff_stat}\n"
                 f"--- git diff {base_sha}..{after_sha} ---\n{full_diff}\n"
             )
-            rrc, rout, rerr, rto = _invoke_agent(rev_cfg, review_prompt, cwd=wt_dir)
+            rrc, rout, rerr, rto, rev_usage = _invoke_and_record(rev_cfg, review_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="review")
             if rto or rrc != 0:
                 _die(4, f"reviewer CLI failed (rc={rrc}, timed_out={rto}): {rerr.strip()[:300]}")
 
@@ -1290,6 +2357,7 @@ def cmd_phase2(args, cfg):
         return _run_phase2_locked(
             repo, common_dir, feature, cur, cur_path, trunk, trunk_head,
             impl_cfg, rev_cfg, args.planner_model, verify_timeout, args.push,
+            state_dir=_run_dir_for(repo, feature),
         )
 
 
@@ -1394,7 +2462,7 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
             prompt += f"\n--- FRONTMATTER / SCHEMA ERRORS TO FIX ---\n{format_feedback}\n"
 
         _log(f"Step 1 (planner:{plan_cfg['model_id']}) attempt {attempt + 1} for {feature}")
-        rc, out, err, timed_out = _invoke_agent(plan_cfg, prompt, cwd=repo)
+        rc, out, err, timed_out, plan_usage = _invoke_and_record(plan_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="planner")
         if timed_out or rc != 0:
             _die(4, f"planner CLI failed (rc={rc}, timed_out={timed_out}): {err.strip()[:300]}")
 
@@ -1473,7 +2541,7 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
     _die(4, "planner failed unexpectedly")
 
 
-def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, answer_text=None):
+def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, answer_text=None, reset_usage=False):
     """Validate prerequisites synchronously, then detach a background worker process."""
     run_dir = _run_dir_for(repo, feature)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1512,16 +2580,24 @@ def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, 
 
     log_path = run_dir / "run.log"
     state_path = run_dir / "state.json"
-    _update_run_state(
-        run_dir,
-        status="starting",
-        feature=feature,
-        repo=str(repo),
-        started_at=_utc_now(),
-        log_path=str(log_path),
-        exit_code=None,
-        reason="",
-    )
+    bg_fields = {
+        "status": "starting",
+        "feature": feature,
+        "repo": str(repo),
+        "started_at": _utc_now(),
+        "log_path": str(log_path),
+        "exit_code": None,
+        "reason": "",
+    }
+    if reset_usage and state_path.is_file():
+        try:
+            prev = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+        if isinstance(prev, dict) and (prev.get("status") == "accept" or prev.get("exit_code") == 0 or prev.get("feature") != feature):
+            bg_fields["invocations"] = []
+            bg_fields["usage_summary"] = _aggregate_usage_summary([])
+    _update_run_state(run_dir, **bg_fields)
     with open(log_path, "a", encoding="utf-8") as log_fh:
         log_fh.write(f"\n=== [{_utc_now()}] spawning background {subcmd} for {feature} ===\n")
         log_fh.flush()
@@ -1563,7 +2639,37 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
         trunk, existing_cur = _resolve_trunk_for_run(repo, feature, cur_path)
         trunk_head = _require_clean_trunk(repo, trunk, check_remote=args.push)
 
+        journal_path = repo / ".pipeline" / feature / "journal.md"
+        _, init_tail_trans, _, _ = _read_journal_tail_strict(journal_path)
         if existing_cur is None:
+            # Preserve prior invocations when retrying a failed/interrupted initial Step 1 before current.json existed,
+            # or when re-running an already-completed feature whose journal already reached review->review/done;
+            # reset only when starting a genuinely fresh run with no journal history.
+            sp = Path(state_dir) / "state.json" if state_dir else None
+            prev_state = {}
+            if sp is not None and sp.is_file():
+                try:
+                    loaded = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        prev_state = loaded
+                except Exception:
+                    prev_state = {}
+            prev_invs = prev_state.get("invocations") if isinstance(prev_state.get("invocations"), list) else []
+            keep_prev = (
+                init_tail_trans is not None
+                or (
+                    bool(prev_invs)
+                    and prev_state.get("feature") == feature
+                    and prev_state.get("status") != "accept"
+                    and prev_state.get("exit_code") != 0
+                )
+            )
+            if not keep_prev:
+                _update_run_state(
+                    state_dir,
+                    invocations=[],
+                    usage_summary=_aggregate_usage_summary([]),
+                )
             remote_r = _git(repo, ["config", "--get", "remote.origin.url"], check=False)
             repo_id = remote_r.stdout.strip() if remote_r.returncode == 0 and remote_r.stdout.strip() else str(repo)
             cur = {
@@ -1580,7 +2686,6 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
             if cur.get("planner_model") and _norm_model(cur["planner_model"]) != _norm_model(plan_cfg["model_id"]):
                 _die(4, f"model-separation/config mismatch: current.json planner_model={cur['planner_model']} != runners.json planner.model_id={plan_cfg['model_id']}")
 
-        journal_path = repo / ".pipeline" / feature / "journal.md"
         saved_idea = Path(state_dir) / "idea.md" if state_dir else None
         if idea_text and saved_idea is not None:
             saved_idea.parent.mkdir(parents=True, exist_ok=True)
@@ -1625,6 +2730,7 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
                 rc2, trunk_head, info2 = _step2_review_plan_locked(
                     repo, feature, cur, cur_path, trunk, trunk_head,
                     rev_cfg, impl_cfg["model_id"], plan_cfg["model_id"], args.push,
+                    state_dir=state_dir,
                 )
                 if rc2 == 0:
                     _log(f"Step 2 passed ({info2['verdict']}); entering Phase II (0 planner tokens from here)")
@@ -1657,6 +2763,7 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
             repo, common_dir, feature, cur, cur_path, trunk, trunk_head,
             impl_cfg, rev_cfg, plan_cfg["model_id"], verify_timeout, args.push,
             state_cb=_state_cb,
+            state_dir=state_dir,
         )
 
 
@@ -1686,7 +2793,7 @@ def cmd_run(args, cfg):
         plan_file = repo / ".pipeline" / feature / "plan.md"
         if tail_trans is None and not plan_file.is_file() and not idea_text:
             _die(64, "--idea or --idea-file is required when starting a new feature with no plan.md")
-        return _spawn_background("run", args, repo, feature, args.config, idea_text=idea_text)
+        return _spawn_background("run", args, repo, feature, args.config, idea_text=idea_text, reset_usage=(existing_cur is None and tail_trans is None))
 
     state_dir = Path(args._state_dir) if args._state_dir else _run_dir_for(repo, feature)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -1696,7 +2803,7 @@ def cmd_run(args, cfg):
         return rc
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 4
-        if code not in (0, 2, 3):
+        if code not in (0, 2, 3) and code < 128:
             _update_run_state(state_dir, status="error", reason=_LAST_DIE_MSG, exit_code=code)
         raise
     except Exception as exc:
@@ -1803,7 +2910,7 @@ def cmd_resume(args, cfg):
         return rc
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 4
-        if code not in (0, 2, 3):
+        if code not in (0, 2, 3) and code < 128:
             _update_run_state(state_dir, status="error", reason=_LAST_DIE_MSG, exit_code=code)
         raise
 
@@ -1863,6 +2970,11 @@ def cmd_status(args):
     if status_val in ("starting", "running") and not alive:
         status_val = "exited_unexpectedly"
 
+    invocations = state.get("invocations") if isinstance(state.get("invocations"), list) else []
+    usage_summary = state.get("usage_summary") if isinstance(state.get("usage_summary"), dict) else None
+    if usage_summary is None and invocations:
+        usage_summary = _aggregate_usage_summary(invocations)
+
     out_obj = {
         "feature": feature,
         "repo": str(repo),
@@ -1881,6 +2993,8 @@ def cmd_status(args):
         "reason": state.get("reason", ""),
         "next_action": state.get("next_action", ""),
         "log_path": str(log_path) if log_path.is_file() else "",
+        "usage_summary": usage_summary,
+        "invocations": invocations,
     }
     if args.json:
         print(json.dumps(out_obj, indent=2, ensure_ascii=False))
@@ -1891,6 +3005,9 @@ def cmd_status(args):
             f"plan_rejects={out_obj['plan_rejects']} review_rejects={out_obj['review_rejects']} "
             f"exit={out_obj['exit_code'] if out_obj['exit_code'] is not None else '-'}"
         )
+        usage_line = _format_usage_line(usage_summary)
+        if usage_line:
+            print(usage_line)
         if out_obj["journal_tail"]:
             print(f"JOURNAL seq={seq} tail={out_obj['journal_tail']} output={tail_out}")
         if out_obj["reason"]:
@@ -2009,14 +3126,14 @@ def cmd_init_config(args):
         agy_model = _read_local_json_field("~/.gemini/antigravity-cli/settings.json", "model", "Gemini 4 Neon (High)")
         planner_cfg = {
             "model_id": agy_model,
-            "argv": [agy_bin, "-p", "--mode", "auto", "--model", agy_model, "--dangerously-skip-permissions", "{prompt}"],
+            "argv": [agy_bin, "--output-format", "json", "--mode", "auto", "--model", agy_model, "--dangerously-skip-permissions", "-p", "{prompt}"],
             "prompt_via": "arg",
             "timeout_s": 900,
         }
     elif claude_bin:
         planner_cfg = {
             "model_id": "opus",
-            "argv": [claude_bin, "-p", "--model", "opus", "--permission-mode", "acceptEdits", "{prompt}"],
+            "argv": [claude_bin, "-p", "--output-format", "json", "--model", "opus", "--permission-mode", "acceptEdits", "{prompt}"],
             "prompt_via": "arg",
             "timeout_s": 900,
         }
@@ -2032,7 +3149,7 @@ def cmd_init_config(args):
         pi_model = _read_local_json_field("~/.pi/agent/settings.json", "defaultModel", "group/pi-main")
         impl_cfg = {
             "model_id": pi_model,
-            "argv": [pi_bin, "-p", "--no-session", "--no-mcp", "--model", pi_model, "--", "{prompt}"],
+            "argv": [pi_bin, "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", pi_model, "--", "{prompt}"],
             "prompt_via": "arg",
             "timeout_s": 1800,
         }
@@ -2047,7 +3164,7 @@ def cmd_init_config(args):
     rev_model = "gpt-6.2-astra"
     reviewer_cfg = {
         "model_id": rev_model,
-        "argv": [codex_bin, "exec", "-s", "read-only", "-m", rev_model, "-"],
+        "argv": [codex_bin, "exec", "--json", "-s", "read-only", "-m", rev_model, "-"],
         "prompt_via": "stdin",
         "timeout_s": 600,
     }
