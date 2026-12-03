@@ -1560,6 +1560,824 @@ class TestEndToEndRunner(unittest.TestCase):
         )
         self.assertEqual(out_se.encode("utf-8", errors="surrogateescape"), b"\xfe\xff")
 
+    def test_worker_auto_escalates_on_review_rejection_only(self) -> None:
+        models_seen = self.root / "esc_models.log"
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                logp = pathlib.Path({str(models_seen)!r})
+                with open(logp, "a", encoding="utf-8") as fh:
+                    fh.write(model + "\\n")
+                p = pathlib.Path("work.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "work.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"work by {{model}}"], check=True)
+                print("done")
+                """
+            ),
+        )
+        rev_count = self.root / "esc_rev_count"
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                cnt_p = pathlib.Path({str(rev_count)!r})
+                n = int(cnt_p.read_text()) + 1 if cnt_p.exists() else 1
+                cnt_p.write_text(str(n))
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                if n == 1:
+                    verdict = {{"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}}
+                elif n == 2:
+                    verdict = {{
+                        "verdict": "CHANGES_REQUESTED",
+                        "reviewed_sha": sha,
+                        "findings": [{{"tag": "semantic_bug", "severity": "blocking", "file": "work.txt:1", "summary": "needs stronger fix"}}],
+                    }}
+                else:
+                    verdict = {{"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}}
+                out_path.write_text("```plite-verdict\\n" + json.dumps(verdict) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        # Run 1: R1 APPROVE -> escalated model must NOT be invoked
+        rc1 = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Easy fix",
+                "--acceptance", "work.txt exists and verify exits 0",
+                "--verify", "test -f work.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-model", "claude-opus-4",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(models_seen.read_text(encoding="utf-8").splitlines(), ["claude-sonnet-4"])
+
+        # Run 2: R1 CHANGES_REQUESTED -> R2 switches automatically to claude-opus-4
+        models_seen.unlink()
+        rc2 = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Harder fix",
+                "--acceptance", "work.txt updated after review feedback",
+                "--verify", "test -f work.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-model", "claude-opus-4",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(models_seen.read_text(encoding="utf-8").splitlines(), ["claude-sonnet-4", "claude-opus-4"])
+        rec2 = self._read_jsonl()[-1]
+        worker_invs = [x for x in rec2["invocation_history"] if x["role"] == "worker"]
+        self.assertEqual([(x["model"], x["escalated"]) for x in worker_invs], [("claude-sonnet-4", False), ("claude-opus-4", True)])
+        self.assertEqual(rec2["resolved_models"]["escalated_worker"]["model"], "claude-opus-4")
+
+    def test_worker_auto_escalates_on_verify_failure_and_tracks_contributing_families(self) -> None:
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                pathlib.Path("broken.txt").write_text("bad\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "broken.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", "initial failing attempt"], check=True)
+                print("tried")
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "agy",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("agy 1.5")
+                    raise SystemExit(0)
+                sys.stdin.read()
+                pathlib.Path("fixed.txt").write_text("ok\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "fixed.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", "escalated fix"], check=True)
+                print(json.dumps({"conversation_id": "c-esc", "status": "SUCCESS", "response": "fixed", "usage": {"input_tokens": 200, "output_tokens": 40, "total_tokens": 240}}))
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                verdict = {"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}
+                out_path.write_text("```plite-verdict\\n" + json.dumps(verdict) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        rc = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Fix failing verify",
+                "--acceptance", "fixed.txt exists so external verify passes",
+                "--verify", "test -f fixed.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker", "agy",
+                "--escalate-worker-model", "gemini-4-neon-high",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        rec = self._read_jsonl()[-1]
+        self.assertEqual(rec["verify_failures"], 1)
+        self.assertEqual(rec["contributing_families"], ["anthropic", "google"])
+        worker_invs = [x for x in rec["invocation_history"] if x["role"] == "worker"]
+        self.assertEqual(
+            [(x["cli"], x["model"], x["escalated"]) for x in worker_invs],
+            [("claude", "claude-sonnet-4", False), ("agy", "gemini-4-neon-high", True)],
+        )
+
+    def test_escalated_worker_guards_and_resume_semantics(self) -> None:
+        # 1. Upfront family collision between escalated_worker and reviewer fails closed before creating run dir
+        rc_col = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Collision test",
+                "--acceptance", "must reject reviewer family collision upfront",
+                "--verify", "true",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker", "codex",
+                "--escalate-worker-model", "gpt-6.2-sol",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_col, 2)
+        self.assertFalse((self.state / "runs").exists())
+
+        # 2. --escalate-worker-family without --escalate-worker or --escalate-worker-model fails closed
+        rc_fam = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Family only",
+                "--acceptance", "must reject orphan escalate-worker-family",
+                "--verify", "true",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-family", "google",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_fam, 2)
+
+        # 3. Interrupted run with escalated_worker preserved on plain resume, and superseded on explicit --worker swap
+        models_seen = self.root / "resume_esc_models.log"
+        agy_fail_once = self.root / "agy_fail_once"
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(models_seen)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(f"claude:{{model}}\\n")
+                p = pathlib.Path("res.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "res.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"claude {{model}}"], check=True)
+                print("ok")
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "agy",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("agy 1.5")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                sys.stdin.read()
+                with open({str(models_seen)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(f"agy:{{model}}\\n")
+                flag = pathlib.Path({str(agy_fail_once)!r})
+                if not flag.exists():
+                    flag.write_text("failed_once")
+                    print("quota 429", file=sys.stderr)
+                    raise SystemExit(1)
+                p = pathlib.Path("res.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "res.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"agy {{model}}"], check=True)
+                print(json.dumps({{"conversation_id": "c-r2", "status": "SUCCESS", "response": "ok"}}))
+                """
+            ),
+        )
+        rev_cnt = self.root / "resume_esc_rev_cnt"
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                cnt_p = pathlib.Path({str(rev_cnt)!r})
+                n = int(cnt_p.read_text()) + 1 if cnt_p.exists() else 1
+                cnt_p.write_text(str(n))
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                if n == 1:
+                    verdict = {{
+                        "verdict": "CHANGES_REQUESTED",
+                        "reviewed_sha": sha,
+                        "findings": [{{"tag": "semantic_bug", "severity": "blocking", "file": "res.txt:1", "summary": "fix it"}}],
+                    }}
+                else:
+                    verdict = {{"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}}
+                out_path.write_text("```plite-verdict\\n" + json.dumps(verdict) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        rc_init = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Resume escalation test",
+                "--acceptance", "res.txt committed and approved",
+                "--verify", "test -f res.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker", "agy",
+                "--escalate-worker-model", "gemini-4-neon-high",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_init, 3)  # R2 escalated to agy and hit simulated 429
+        run_id = self._read_jsonl()[-1]["run_id"]
+        # Reviewer swap to google must fail closed because agy (google) already ran as escalated worker
+        rc_bad_swap = plite.main(
+            [
+                "resume",
+                "--run-id", run_id,
+                "--worker", "claude",
+                "--worker-model", "claude-opus-4",
+                "--reviewer", "agy",
+                "--reviewer-model", "gemini-4-neon",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_bad_swap, 2)
+        # Explicit worker override (--worker claude --worker-model claude-opus-4) supersedes stale agy escalation
+        rc_swap = plite.main(
+            [
+                "resume",
+                "--run-id", run_id,
+                "--worker", "claude",
+                "--worker-model", "claude-opus-4",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_swap, 0)
+        self.assertEqual(
+            models_seen.read_text(encoding="utf-8").splitlines(),
+            ["claude:claude-sonnet-4", "agy:gemini-4-neon-high", "claude:claude-opus-4"],
+        )
+
+    def test_escalation_review_regressions(self) -> None:
+        # 1. No-new-commit retry does NOT prematurely trigger escalated_worker (only external verify / review reject)
+        models_nc = self.root / "nc_models.log"
+        nc_flag = self.root / "nc_once"
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(models_nc)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(model + "\\n")
+                flag = pathlib.Path({str(nc_flag)!r})
+                if not flag.exists():
+                    flag.write_text("skipped_commit")
+                    print("forgot to commit")
+                    raise SystemExit(0)
+                pathlib.Path("nc.txt").write_text("committed\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "nc.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", "commit on retry"], check=True)
+                print("ok")
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                out_path.write_text("```plite-verdict\\n" + json.dumps({"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        rc_nc = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "No commit retry test",
+                "--acceptance", "nc.txt committed without premature escalation",
+                "--verify", "test -f nc.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-model", "claude-opus-4",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_nc, 0)
+        self.assertEqual(models_nc.read_text(encoding="utf-8").splitlines(), ["claude-sonnet-4", "claude-sonnet-4"])
+
+        # 2. Bare resume AND same-worker --worker resume before first escalation both preserve escalated_worker & identity_source
+        models_br = self.root / "bare_resume_models.log"
+        rev_br_cnt = self.root / "bare_resume_rev_cnt"
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(models_br)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(model + "\\n")
+                p = pathlib.Path("br.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "br.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"br {{model}}"], check=True)
+                print("ok")
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                cp = pathlib.Path({str(rev_br_cnt)!r})
+                n = int(cp.read_text()) + 1 if cp.exists() else 1
+                cp.write_text(str(n))
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                if n == 1:
+                    print("transient review error", file=sys.stderr)
+                    raise SystemExit(1)
+                if n == 2:
+                    verdict = {{
+                        "verdict": "CHANGES_REQUESTED",
+                        "reviewed_sha": sha,
+                        "findings": [{{"tag": "semantic_bug", "severity": "blocking", "file": "br.txt:1", "summary": "escalate now"}}],
+                    }}
+                else:
+                    verdict = {{"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}}
+                out_path.write_text("```plite-verdict\\n" + json.dumps(verdict) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        rc_br1 = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Bare resume preserves escalation",
+                "--acceptance", "br.txt upgraded to opus after rejection",
+                "--verify", "test -f br.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-model", "claude-opus-4",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_br1, 3)  # reviewer failed on R1 before any escalation
+        br_run_id = self._read_jsonl()[-1]["run_id"]
+        # Bare resume (no --worker flags) must preserve escalated_worker and its identity_source="model_arg"
+        rc_br2 = plite.main(
+            ["resume", "--run-id", br_run_id, "--no-notify", "--state-dir", str(self.state)]
+        )
+        self.assertEqual(rc_br2, 0)
+        self.assertEqual(models_br.read_text(encoding="utf-8").splitlines(), ["claude-sonnet-4", "claude-opus-4"])
+        br_manifest = json.loads((self.state / "runs" / br_run_id / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(br_manifest["escalated_worker"]["identity_source"], "model_arg")
+
+        # Same-worker skill-driven resume (--worker claude) must ALSO preserve escalated_worker
+        models_br.unlink()
+        rev_br_cnt.unlink()
+        rc_sw1 = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Same worker resume preserves escalation",
+                "--acceptance", "br.txt upgraded after same-worker resume",
+                "--verify", "test -f br.txt",
+                "--risk", "low",
+                "--worker", "claude",
+                "--worker-model", "claude-sonnet-4",
+                "--escalate-worker-model", "claude-opus-4",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_sw1, 3)
+        sw_run_id = self._read_jsonl()[-1]["run_id"]
+        rc_sw2 = plite.main(
+            ["resume", "--run-id", sw_run_id, "--worker", "claude", "--no-notify", "--state-dir", str(self.state)]
+        )
+        self.assertEqual(rc_sw2, 0)
+        self.assertEqual(models_br.read_text(encoding="utf-8").splitlines(), ["claude-sonnet-4", "claude-opus-4"])
+
+        # 3. Worker override during review-phase resume persists across a second reviewer interruption
+        models_ov = self.root / "ov_models.log"
+        rev_ov_cnt = self.root / "ov_rev_cnt"
+        write_executable(
+            self.bin_dir / "agy",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("agy 1.5")
+                    raise SystemExit(0)
+                sys.stdin.read()
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(models_ov)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(f"agy:{{model}}\\n")
+                p = pathlib.Path("ov.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "ov.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"agy {{model}}"], check=True)
+                print(json.dumps({{"conversation_id": "c-ov", "status": "SUCCESS", "response": "ok"}}))
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("claude 2.1")
+                    raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(models_ov)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(f"claude:{{model}}\\n")
+                p = pathlib.Path("ov.txt")
+                prev = p.read_text(encoding="utf-8") if p.exists() else ""
+                p.write_text(prev + model + "\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "ov.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", f"claude {{model}}"], check=True)
+                print("ok")
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv:
+                    print("codex 0.172")
+                    raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                cp = pathlib.Path({str(rev_ov_cnt)!r})
+                n = int(cp.read_text()) + 1 if cp.exists() else 1
+                cp.write_text(str(n))
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                if n in (1, 2):
+                    raise SystemExit(1)
+                if n == 3:
+                    verdict = {{
+                        "verdict": "CHANGES_REQUESTED",
+                        "reviewed_sha": sha,
+                        "findings": [{{"tag": "semantic_bug", "severity": "blocking", "file": "ov.txt:1", "summary": "fix"}}],
+                    }}
+                else:
+                    verdict = {{"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}}
+                out_path.write_text("```plite-verdict\\n" + json.dumps(verdict) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        rc_ov1 = plite.main(
+            [
+                "run",
+                "--repo", str(self.repo),
+                "--task", "Review phase override persistence",
+                "--acceptance", "ov.txt uses replacement worker after second interruption",
+                "--verify", "test -f ov.txt",
+                "--risk", "low",
+                "--worker", "agy",
+                "--worker-model", "gemini-4-neon",
+                "--escalate-worker-model", "gemini-4-neon-high",
+                "--reviewer", "codex",
+                "--reviewer-model", "gpt-6.2-sol",
+                "--no-notify",
+                "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_ov1, 3)  # reviewer fails #1
+        ov_run_id = self._read_jsonl()[-1]["run_id"]
+        # Operator replaces worker with claude/opus while in review phase; reviewer fails #2
+        rc_ov2 = plite.main(
+            [
+                "resume", "--run-id", ov_run_id,
+                "--worker", "claude", "--worker-model", "claude-opus-4",
+                "--no-notify", "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_ov2, 3)
+        # Next bare resume must keep claude-opus-4 (NOT revert to agy/gemini-4-neon)
+        rc_ov3 = plite.main(
+            ["resume", "--run-id", ov_run_id, "--no-notify", "--state-dir", str(self.state)]
+        )
+        self.assertEqual(rc_ov3, 0)
+        self.assertEqual(
+            models_ov.read_text(encoding="utf-8").splitlines(),
+            ["agy:gemini-4-neon", "claude:claude-opus-4"],
+        )
+
+        # 4. Malformed contributing_families / invocation_history reconciliation / malformed escalated_worker / removed 3rd CLI probe
+        corrupt_dir = self.state / "runs" / "corrupt-guards"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        base_m = {
+            "run_id": "corrupt-guards",
+            "repo": str(self.repo),
+            "slug": "corrupt-guards",
+            "risk_class": "low",
+            "task_type": "feature",
+            "acceptance_criteria": "guards reject malformed manifests",
+            "base_ref": "main",
+            "base_sha": self.base_sha,
+            "branch": "main",
+            "worktree_path": str(self.repo),
+            "worker": {"cli": "claude", "model": "claude-sonnet-4", "family": "anthropic", "identity_source": "model_arg"},
+            "reviewer": {"cli": "codex", "model": "gpt-6.2-sol", "family": "openai", "identity_source": "model_arg"},
+            "escalated_worker": None,
+            "cli_versions": {"claude": "2.1", "codex": "0.172", "agy": "1.5"},
+            "contributing_families": ["anthropic"],
+            "invocation_history": [{"role": "worker", "cli": "agy", "model": "gemini-4-neon", "family": "google"}],
+            "worker_invocations": 1,
+            "reviewer_invocations": 0,
+            "review_rounds": 0,
+            "verify_failures": 0,
+            "phase": "review",
+            "status": "infra_error",
+            "telemetry_recorded": True,
+        }
+        # 4a. contributing_families: {} must fail closed
+        m_bad_cf = dict(base_m, contributing_families={})
+        plite.atomic_write_json(corrupt_dir / "manifest.json", m_bad_cf)
+        self.assertEqual(
+            plite.main(["resume", "--run-id", "corrupt-guards", "--reviewer", "agy", "--reviewer-model", "gemini-4-neon", "--no-notify", "--state-dir", str(self.state)]),
+            2,
+        )
+        # 4b. Missing 'google' in contributing_families still caught via invocation_history
+        plite.atomic_write_json(corrupt_dir / "manifest.json", base_m)
+        self.assertEqual(
+            plite.main(["resume", "--run-id", "corrupt-guards", "--reviewer", "agy", "--reviewer-model", "gemini-4-neon", "--no-notify", "--state-dir", str(self.state)]),
+            2,
+        )
+        # 4c. Malformed escalated_worker ([], {}, {"cli": "claude"}) all fail closed with rc=2 (never KeyError)
+        for bad_esc in ([], {}, {"cli": "claude"}):
+            plite.atomic_write_json(corrupt_dir / "manifest.json", dict(base_m, escalated_worker=bad_esc))
+            self.assertEqual(
+                plite.main(["resume", "--run-id", "corrupt-guards", "--no-notify", "--state-dir", str(self.state)]),
+                2,
+            )
+        # 4d. Removed 3rd CLI (agy) must be re-probed on resume even when cli_versions has a stale entry
+        plite.atomic_write_json(
+            corrupt_dir / "manifest.json",
+            dict(
+                base_m,
+                escalated_worker={"cli": "agy", "model": "gemini-4-neon-high", "family": "google", "identity_source": "model_arg"},
+            ),
+        )
+        orig_which = plite.shutil.which
+        with mock.patch("plite.shutil.which", side_effect=lambda name: None if name == "agy" else orig_which(name)):
+            self.assertEqual(
+                plite.main(["resume", "--run-id", "corrupt-guards", "--no-notify", "--state-dir", str(self.state)]),
+                2,
+            )
+        # 4e. Explicit invocation_history=null and contradictory worker history entry fail closed
+        plite.atomic_write_json(corrupt_dir / "manifest.json", dict(base_m, invocation_history=None))
+        self.assertEqual(
+            plite.main(["resume", "--run-id", "corrupt-guards", "--no-notify", "--state-dir", str(self.state)]),
+            2,
+        )
+        plite.atomic_write_json(
+            corrupt_dir / "manifest.json",
+            dict(
+                base_m,
+                invocation_history=[{"role": "worker", "cli": "agy", "model": "gemini-4-neon", "family": "anthropic"}],
+            ),
+        )
+        self.assertEqual(
+            plite.main(["resume", "--run-id", "corrupt-guards", "--reviewer", "agy", "--reviewer-model", "gemini-4-neon", "--no-notify", "--state-dir", str(self.state)]),
+            2,
+        )
+        # 4f. Unpinned claude cli_default escalated_worker re-resolves settings.json and rejects opaque or OpenAI drift,
+        # and model_arg/config identities with model=None or null cli_versions/external_verify_failures/bad history fail closed
+        for drifted in ("gpt-6.2-sol", "private-route"):
+            with mock.patch("plite.read_claude_settings_model", return_value=drifted):
+                with self.assertRaises(plite.PliteError):
+                    plite.restore_manifest_identity(
+                        {"cli": "claude", "model": None, "family": "anthropic", "identity_source": "cli_default"},
+                        "escalated_worker",
+                    )
+        for bad_src in ("model_arg", "config"):
+            with self.assertRaises(plite.PliteError):
+                plite.restore_manifest_identity(
+                    {"cli": "claude", "model": None, "family": "anthropic", "identity_source": bad_src},
+                    "escalated_worker",
+                )
+        for bad_patch in (
+            {"cli_versions": None},
+            {"external_verify_failures": None},
+            {"invocation_history": [{"role": "worker", "cli": "agy", "model": None, "family": None}]},
+            {"invocation_history": ["not-a-dict"]},
+        ):
+            plite.atomic_write_json(corrupt_dir / "manifest.json", dict(base_m, **bad_patch))
+            self.assertEqual(
+                plite.main(["resume", "--run-id", "corrupt-guards", "--no-notify", "--state-dir", str(self.state)]),
+                2,
+            )
+        # 4g. Legacy manifest without external_verify_failures escalates when pending_feedback_kind == "verify_failed"
+        leg_wt = self.state / "runs" / "legacy-vf" / "worktree"
+        leg_wt.parent.mkdir(parents=True, exist_ok=True)
+        plite.git(self.repo, "worktree", "add", "-b", "plite/legacy-vf", str(leg_wt), self.base_sha)
+        leg_models = self.root / "legacy_vf_models.log"
+        write_executable(
+            self.bin_dir / "claude",
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import pathlib, subprocess, sys
+                if "--version" in sys.argv: print("claude 2.1"); raise SystemExit(0)
+                model = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default"
+                with open({str(leg_models)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(model + "\\n")
+                pathlib.Path("lvf.txt").write_text("ok\\n", encoding="utf-8")
+                subprocess.run(["git", "add", "lvf.txt"], check=True)
+                subprocess.run(["git", "commit", "-m", "legacy vf fix"], check=True)
+                """
+            ),
+        )
+        write_executable(
+            self.bin_dir / "codex",
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, pathlib, subprocess, sys
+                if "--version" in sys.argv: print("codex 0.172"); raise SystemExit(0)
+                out_path = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                out_path.write_text("```plite-verdict\\n" + json.dumps({"verdict": "APPROVE", "reviewed_sha": sha, "findings": []}) + "\\n```\\n", encoding="utf-8")
+                """
+            ),
+        )
+        plite.atomic_write_json(
+            leg_wt.parent / "manifest.json",
+            {
+                "run_id": "legacy-vf",
+                "repo": str(self.repo),
+                "slug": "legacy-vf",
+                "risk_class": "low",
+                "task_type": "feature",
+                "task_text": "Fix legacy verify failure",
+                "acceptance_criteria": "lvf.txt committed",
+                "verify_cmd": "test -f lvf.txt",
+                "base_ref": "main",
+                "base_sha": self.base_sha,
+                "branch": "plite/legacy-vf",
+                "worktree_path": str(leg_wt),
+                "worker": {"cli": "claude", "model": "claude-sonnet-4", "family": "anthropic", "identity_source": "model_arg"},
+                "reviewer": {"cli": "codex", "model": "gpt-6.2-sol", "family": "openai", "identity_source": "model_arg"},
+                "contributing_families": ["anthropic"],
+                "max_rounds": 3,
+                "max_invocations": 6,
+                "allow_protected_edit": False,
+                "extra_protected_globs": [],
+                "worker_invocations": 1,
+                "reviewer_invocations": 0,
+                "review_rounds": 0,
+                "verify_failures": 1,
+                "rounds": [],
+                "step_timings": {},
+                "phase": "worker",
+                "status": "infra_error",
+                "telemetry_recorded": True,
+                "pending_feedback_kind": "verify_failed",
+                "pending_feedback_body": "previous verify failed",
+            },
+        )
+        rc_lvf = plite.main(
+            [
+                "resume", "--run-id", "legacy-vf",
+                "--escalate-worker-model", "claude-opus-4",
+                "--no-notify", "--state-dir", str(self.state),
+            ]
+        )
+        self.assertEqual(rc_lvf, 0)
+        self.assertEqual(leg_models.read_text(encoding="utf-8").splitlines(), ["claude-opus-4"])
+
 
 class TestUsageTelemetry(unittest.TestCase):
     def test_parse_codex_jsonl_cumulative_u2028_failure_and_fallback(self) -> None:

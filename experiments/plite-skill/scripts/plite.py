@@ -433,15 +433,115 @@ def resolve_agent_identity(
     )
 
 
+def resolve_escalated_worker(
+    worker: AgentIdentity,
+    esc_cli: str | None,
+    esc_model: str | None,
+    esc_family: str | None,
+) -> AgentIdentity | None:
+    if esc_cli is None and esc_model is None and esc_family is None:
+        return None
+    if esc_cli is None and esc_model is None:
+        raise PliteError("--escalate-worker-family requires --escalate-worker or --escalate-worker-model")
+    return resolve_agent_identity(esc_cli or worker.cli, esc_model, esc_family)
+
+
+VALID_IDENTITY_SOURCES = ("explicit", "model_arg", "config", "cli_default")
+
+
+def restore_manifest_identity(raw: Any, field_name: str) -> AgentIdentity | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PliteError(f"corrupt manifest: '{field_name}' must be an object or null")
+    cli = raw.get("cli")
+    model = raw.get("model")
+    family = raw.get("family")
+    source = raw.get("identity_source")
+    if not isinstance(cli, str) or not cli.strip():
+        raise PliteError(f"corrupt manifest: '{field_name}.cli' must be a non-empty string")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise PliteError(f"corrupt manifest: '{field_name}.model' must be a non-empty string or null")
+    if not isinstance(family, str) or not family.strip():
+        raise PliteError(f"corrupt manifest: '{field_name}.family' must be a non-empty string")
+    if source is not None and (not isinstance(source, str) or source not in VALID_IDENTITY_SOURCES):
+        raise PliteError(f"corrupt manifest: '{field_name}.identity_source' is invalid ({source!r})")
+    cli_s = cli.strip()
+    model_s = model.strip() if isinstance(model, str) else None
+    family_s = family.strip().lower()
+    if source in ("model_arg", "config") and model_s is None:
+        raise PliteError(f"corrupt manifest: '{field_name}' with identity_source='{source}' requires a non-empty model")
+    explicit_fam = family_s if source in (None, "explicit") else None
+    resolved = resolve_agent_identity(cli_s, model_s, explicit_fam)
+    if resolved.family != family_s:
+        raise PliteError(
+            f"corrupt or drifted manifest: '{field_name}' resolved to family '{resolved.family}' (expected '{family_s}')"
+        )
+    if source is not None and resolved.model == model_s:
+        return dataclasses.replace(resolved, identity_source=source)
+    return resolved
+
+
+def validated_nonneg_int_field(manifest: dict[str, Any], field_name: str) -> int:
+    if field_name not in manifest:
+        return 0
+    val = manifest[field_name]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise PliteError(f"corrupt manifest: '{field_name}' must be a non-negative integer")
+    return val
+
+
+def validated_contributing_families(manifest: dict[str, Any]) -> list[str]:
+    raw_cf = manifest.get("contributing_families")
+    if not isinstance(raw_cf, list) or not all(isinstance(f, str) and f.strip() for f in raw_cf):
+        raise PliteError("corrupt manifest: 'contributing_families' must be a list of non-empty family names")
+    families: list[str] = []
+    for f in raw_cf:
+        norm = f.strip().lower()
+        if norm not in families:
+            families.append(norm)
+    if "invocation_history" in manifest:
+        inv_hist = manifest["invocation_history"]
+        if not isinstance(inv_hist, list):
+            raise PliteError("corrupt manifest: 'invocation_history' must be a list")
+        for idx, item in enumerate(inv_hist):
+            if not isinstance(item, dict) or item.get("role") not in ("worker", "reviewer"):
+                raise PliteError(f"corrupt manifest: invocation_history[{idx}] must be a worker/reviewer record")
+            if item.get("role") != "worker":
+                continue
+            fam = item.get("family")
+            norm_fam = fam.strip().lower() if isinstance(fam, str) and fam.strip() else None
+            model = item.get("model")
+            inferred = infer_family_from_model(model) if isinstance(model, str) and model.strip() else None
+            if norm_fam and inferred and norm_fam != inferred:
+                raise PliteError(
+                    f"corrupt manifest: invocation_history[{idx}] model '{model}' (family='{inferred}') "
+                    f"contradicts declared family '{norm_fam}'"
+                )
+            eff_fam = norm_fam or inferred
+            if not eff_fam:
+                raise PliteError(f"corrupt manifest: invocation_history[{idx}] worker record missing recoverable family")
+            if eff_fam not in families:
+                families.append(eff_fam)
+    return families
+
+
 def enforce_independence(
     worker: AgentIdentity,
     reviewer: AgentIdentity,
     contributing_families: list[str],
+    *,
+    escalated_worker: AgentIdentity | None = None,
 ) -> None:
     if worker.family == reviewer.family:
         raise PliteError(
             f"cross-model guard failed: worker ({worker.cli}/{worker.family}) "
             f"and reviewer ({reviewer.cli}/{reviewer.family}) share model family '{worker.family}'"
+        )
+    if escalated_worker is not None and escalated_worker.family == reviewer.family:
+        raise PliteError(
+            f"cross-model guard failed: escalated worker ({escalated_worker.cli}/{escalated_worker.family}) "
+            f"and reviewer ({reviewer.cli}/{reviewer.family}) share model family '{escalated_worker.family}'"
         )
     if reviewer.family in contributing_families:
         raise PliteError(
@@ -1399,6 +1499,11 @@ def record_terminal_telemetry(state_dir: pathlib.Path, manifest: dict[str, Any])
         "resolved_models": {
             "worker": manifest["worker"],
             "reviewer": manifest["reviewer"],
+            **(
+                {"escalated_worker": manifest["escalated_worker"]}
+                if manifest.get("escalated_worker") is not None
+                else {}
+            ),
         },
         "invocation_history": manifest.get("invocation_history", []),
         "usage_summary": manifest.get("usage_summary")
@@ -1480,6 +1585,7 @@ def execute_loop_locked(
     worker: AgentIdentity,
     reviewer: AgentIdentity,
     *,
+    escalated_worker: AgentIdentity | None = None,
     timeout_sec: int,
     notify_cmd: str | None,
     no_notify: bool,
@@ -1596,17 +1702,34 @@ def execute_loop_locked(
                         f"plite BLOCKED ({manifest['slug']})",
                     )
 
-                enforce_independence(worker, reviewer, manifest["contributing_families"])
+                ext_vf = validated_nonneg_int_field(manifest, "external_verify_failures")
+                if ext_vf == 0 and manifest.get("pending_feedback_kind") == "verify_failed":
+                    ext_vf = 1
+                    manifest["external_verify_failures"] = 1
+                use_escalated = escalated_worker is not None and (
+                    manifest["review_rounds"] >= 1 or ext_vf >= 1
+                )
+                active_worker = escalated_worker if use_escalated else worker
+                if active_worker.model is None:
+                    active_worker = resolve_agent_identity(active_worker.cli, None, None)
+                contributing = validated_contributing_families(manifest)
+                manifest["contributing_families"] = contributing
+                enforce_independence(
+                    active_worker,
+                    reviewer,
+                    contributing,
+                    escalated_worker=escalated_worker,
+                )
 
                 inv_num = manifest["worker_invocations"] + 1
                 round_num = manifest["review_rounds"] + 1
-                manifest["worker"] = worker.to_dict()
+                manifest["worker"] = active_worker.to_dict()
                 manifest["reviewer"] = reviewer.to_dict()
                 manifest["phase"] = "worker"
                 manifest["status"] = "worker_running"
                 manifest["worker_invocations"] = inv_num
-                if worker.family not in manifest["contributing_families"]:
-                    manifest["contributing_families"].append(worker.family)
+                if active_worker.family not in manifest["contributing_families"]:
+                    manifest["contributing_families"].append(active_worker.family)
                 save_manifest(run_dir, manifest)
 
                 worker_prompt = build_worker_prompt(
@@ -1618,7 +1741,7 @@ def execute_loop_locked(
                 worker_out_file = rounds_dir / f"inv-{inv_num:02d}-worker.log"
                 t0 = time.monotonic()
                 rc, w_out, w_err, timed_out, w_usage = invoke_agent_cli(
-                    worker,
+                    active_worker,
                     role="worker",
                     worktree=worktree,
                     prompt=worker_prompt,
@@ -1632,10 +1755,11 @@ def execute_loop_locked(
                 manifest.setdefault("invocation_history", []).append(
                     {
                         "role": "worker",
-                        "cli": worker.cli,
-                        "model": worker.model,
-                        "family": worker.family,
-                        "identity_source": worker.identity_source,
+                        "cli": active_worker.cli,
+                        "model": active_worker.model,
+                        "family": active_worker.family,
+                        "identity_source": active_worker.identity_source,
+                        "escalated": use_escalated,
                         "ts": utc_now(),
                         "duration_sec": dur,
                         "rc": rc,
@@ -1661,7 +1785,7 @@ def execute_loop_locked(
                 if timed_out:
                     return finish(
                         "infra_error",
-                        f"worker ({worker.cli}) timed out after {timeout_sec}s on invocation {inv_num}",
+                        f"worker ({active_worker.cli}) timed out after {timeout_sec}s on invocation {inv_num}",
                         3,
                         f"plite ERROR ({manifest['slug']})",
                     )
@@ -1669,7 +1793,7 @@ def execute_loop_locked(
                     err_tail = _format_failure_tail(w_out, w_err)
                     return finish(
                         "infra_error",
-                        f"worker ({worker.cli}) exited rc={rc} on invocation {inv_num}: {err_tail}",
+                        f"worker ({active_worker.cli}) exited rc={rc} on invocation {inv_num}: {err_tail}",
                         3,
                         f"plite ERROR ({manifest['slug']})",
                     )
@@ -1787,6 +1911,7 @@ def execute_loop_locked(
                     )
                 if v_rc != 0:
                     manifest["verify_failures"] += 1
+                    manifest["external_verify_failures"] = manifest.get("external_verify_failures", 0) + 1
                     feedback_kind = "verify_failed"
                     feedback_body = (
                         f"External verify command `{manifest['verify_cmd']}` failed (rc={v_rc}) on {candidate_sha}:\n\n"
@@ -1816,7 +1941,14 @@ def execute_loop_locked(
                         4,
                         f"plite INTEGRITY VIOLATION ({manifest['slug']})",
                     )
-                enforce_independence(worker, reviewer, manifest["contributing_families"])
+                contributing = validated_contributing_families(manifest)
+                manifest["contributing_families"] = contributing
+                enforce_independence(
+                    worker,
+                    reviewer,
+                    contributing,
+                    escalated_worker=escalated_worker,
+                )
 
                 file_audit = inspect_changed_files(
                     worktree,
@@ -2023,8 +2155,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise PliteError("--acceptance must contain concrete objective criteria (not a placeholder)")
 
     worker = resolve_agent_identity(args.worker, args.worker_model, args.worker_family)
+    escalated_worker = resolve_escalated_worker(
+        worker, args.escalate_worker, args.escalate_worker_model, args.escalate_worker_family
+    )
     reviewer = resolve_agent_identity(args.reviewer, args.reviewer_model, args.reviewer_family)
-    enforce_independence(worker, reviewer, [])
+    enforce_independence(worker, reviewer, [], escalated_worker=escalated_worker)
 
     base_sha = git(repo, "rev-parse", "--verify", f"{args.base}^{{commit}}")
     slug = slugify(args.slug or task_text)
@@ -2054,6 +2189,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "branch": branch,
         "worktree_path": str(worktree_path),
         "worker": worker.to_dict(),
+        "escalated_worker": escalated_worker.to_dict() if escalated_worker else None,
         "reviewer": reviewer.to_dict(),
         "cli_versions": {},
         "invocation_history": [],
@@ -2067,6 +2203,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "reviewer_invocations": 0,
         "review_rounds": 0,
         "verify_failures": 0,
+        "external_verify_failures": 0,
         "candidate_sha": None,
         "verified_sha": None,
         "last_reviewed_sha": None,
@@ -2090,10 +2227,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     with acquire_run_lock(run_dir, run_id):
         save_manifest(run_dir, manifest)
         try:
-            manifest["cli_versions"] = {
+            cli_versions = {
                 worker.cli: detect_cli_version(worker.cli),
                 reviewer.cli: detect_cli_version(reviewer.cli),
             }
+            if escalated_worker is not None and escalated_worker.cli not in cli_versions:
+                cli_versions[escalated_worker.cli] = detect_cli_version(escalated_worker.cli)
+            manifest["cli_versions"] = cli_versions
             git(repo, "worktree", "add", "-b", branch, str(worktree_path), base_sha)
         except ProcessTerminationError as exc:
             manifest["status"] = "integrity_violation"
@@ -2120,6 +2260,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             manifest,
             worker,
             reviewer,
+            escalated_worker=escalated_worker,
             timeout_sec=args.timeout_sec,
             notify_cmd=args.notify_cmd,
             no_notify=args.no_notify,
@@ -2169,11 +2310,49 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
         worker = resolve_agent_identity(w_cli, w_model, w_fam)
         reviewer = resolve_agent_identity(r_cli, r_model, r_fam)
-        enforce_independence(worker, reviewer, manifest["contributing_families"])
+
+        has_esc_arg = any(
+            x is not None for x in (args.escalate_worker, args.escalate_worker_model, args.escalate_worker_family)
+        )
+        worker_changed = (
+            (args.worker is not None and args.worker != prev_w.get("cli"))
+            or (args.worker_model is not None and args.worker_model != prev_w.get("model"))
+            or (args.worker_family is not None and args.worker_family.strip().lower() != prev_w.get("family"))
+        )
+        if (
+            not worker_changed
+            and worker.model == prev_w.get("model")
+            and isinstance(prev_w.get("identity_source"), str)
+            and prev_w["identity_source"] in VALID_IDENTITY_SOURCES
+        ):
+            worker = dataclasses.replace(worker, identity_source=prev_w["identity_source"])
+        if has_esc_arg:
+            escalated_worker = resolve_escalated_worker(
+                worker, args.escalate_worker, args.escalate_worker_model, args.escalate_worker_family
+            )
+        elif worker_changed:
+            # Explicit worker swap to a different worker supersedes any prior auto-escalation target unless re-specified.
+            escalated_worker = None
+        else:
+            escalated_worker = restore_manifest_identity(manifest.get("escalated_worker"), "escalated_worker")
+
+        validated_nonneg_int_field(manifest, "external_verify_failures")
+        if "cli_versions" in manifest and not isinstance(manifest["cli_versions"], dict):
+            raise PliteError("corrupt manifest: 'cli_versions' must be an object")
+
+        contributing = validated_contributing_families(manifest)
+        manifest["contributing_families"] = contributing
+        enforce_independence(
+            worker, reviewer, contributing, escalated_worker=escalated_worker
+        )
 
         try:
-            manifest.setdefault("cli_versions", {})[worker.cli] = detect_cli_version(worker.cli)
-            manifest["cli_versions"][reviewer.cli] = detect_cli_version(reviewer.cli)
+            probed_clis = {worker.cli, reviewer.cli}
+            cli_versions = manifest.setdefault("cli_versions", {})
+            cli_versions[worker.cli] = detect_cli_version(worker.cli)
+            cli_versions[reviewer.cli] = detect_cli_version(reviewer.cli)
+            if escalated_worker is not None and escalated_worker.cli not in probed_clis:
+                cli_versions[escalated_worker.cli] = detect_cli_version(escalated_worker.cli)
         except ProcessTerminationError as exc:
             manifest["status"] = "integrity_violation"
             manifest["outcome_reason"] = f"integrity violation (resume-timeout-cleanup): {exc}"
@@ -2182,6 +2361,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
             flush_manifest_telemetry(state_dir, run_dir, manifest)
             return 4
 
+        manifest["worker"] = worker.to_dict()
+        manifest["reviewer"] = reviewer.to_dict()
+        manifest["escalated_worker"] = escalated_worker.to_dict() if escalated_worker else None
         reason = args.resume_reason or "quota_swap"
         manifest.setdefault("interventions_by_reason", {})
         manifest["interventions_by_reason"][reason] = manifest["interventions_by_reason"].get(reason, 0) + 1
@@ -2193,6 +2375,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             manifest,
             worker,
             reviewer,
+            escalated_worker=escalated_worker,
             timeout_sec=args.timeout_sec,
             notify_cmd=args.notify_cmd,
             no_notify=args.no_notify,
@@ -2583,6 +2766,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--reviewer-model", default=None)
     r.add_argument("--worker-family", default=None)
     r.add_argument("--reviewer-family", default=None)
+    r.add_argument("--escalate-worker", choices=VALID_CLIS, default=None, help="Optional stronger worker CLI used after review rejection or verify failure")
+    r.add_argument("--escalate-worker-model", default=None, help="Optional stronger worker model used after review rejection or verify failure")
+    r.add_argument("--escalate-worker-family", default=None)
     r.add_argument("--base", default="main", help="Base branch/ref (default: main)")
     r.add_argument("--slug", default=None)
     r.add_argument("--task-type", default="feature", choices=("bugfix", "feature", "refactor", "docs", "chore"))
@@ -2603,6 +2789,9 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--reviewer-model", default=None)
     rs.add_argument("--worker-family", default=None)
     rs.add_argument("--reviewer-family", default=None)
+    rs.add_argument("--escalate-worker", choices=VALID_CLIS, default=None)
+    rs.add_argument("--escalate-worker-model", default=None)
+    rs.add_argument("--escalate-worker-family", default=None)
     rs.add_argument("--resume-reason", default="quota_swap")
     rs.add_argument("--timeout-sec", type=int, default=600)
     rs.add_argument("--notify-cmd", default=None)
