@@ -4,6 +4,8 @@
 Independent of operator's global git init.defaultBranch (explicitly initializes `main`).
 Run: python3 skills/pipeline-coordinate/scripts/run-loop-test.py
 """
+import contextlib
+import io
 import json
 import os
 import stat
@@ -2028,6 +2030,592 @@ print(json.dumps({
               and us49b.get("observed", {}).get("roles", {}).get("planner", {}).get("tokens_reported") == 1
               and us49b.get("observed", {}).get("roles", {}).get("planner", {}).get("total_tokens_known") == 1200,
               f"r49_bg={r49_bg.returncode} st49a={st49a.get('usage_summary')} r49b={(r49b_bg.returncode, r49b_stop.returncode, r49b_retry.returncode)} invs49b={invs49b} us49b={us49b}")
+
+        # 50. T1: stop immediately after Round 1 Step 4 rejects. The second implementer
+        # interrupts the runner before committing, leaving review→impl · failed as the physical tail.
+        rev_reject_then_fail = stubs / "rev-reject-then-fail.py"
+        _write_exe(rev_reject_then_fail, """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+_ = sys.stdin.read()
+counter = Path(sys.argv[1])
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+if n == 1:
+    print("VERDICT: REJECT | CAUSE: impl_bug")
+    print("Try another round.")
+else:
+    sys.stderr.write("unexpected additional reviewer call\\n")
+    sys.exit(1)
+""")
+        impl_stop_after_reject = stubs / "impl-stop-after-reject.py"
+        _write_exe(impl_stop_after_reject, """#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+from pathlib import Path
+counter = Path(sys.argv[1])
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+if n > 1:
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(1)
+    sys.exit(1)
+Path("delivered.txt").write_text("round 1\\n")
+subprocess.run(["git", "add", "delivered.txt"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", "impl round 1"], check=True)
+print("## Assumptions\\n- none")
+""")
+
+        def _state_path(work):
+            common = Path(_git(work, "rev-parse", "--path-format=absolute", "--git-common-dir", env=git_env))
+            return common / "pipeline-runs" / FEATURE / "state.json"
+
+        def _write_state(work, obj):
+            path = _state_path(work)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+            return path
+
+        w50 = _mk_fixture(root, "t50", stage="review", tail_trans="review→impl · failed",
+                          planner_model="planner-root", git_env=git_env)
+        _write_state(w50, {"status": "error", "feature": FEATURE, "exit_code": 4, "invocations": []})
+        rev50_count = root / "rev50-count"
+        impl50_initial_count = root / "impl50-initial"
+        c50_initial = _mk_config(
+            root, "t50-initial", [str(impl_stop_after_reject), str(impl50_initial_count), "{prompt}"],
+            [str(rev_reject_then_fail), str(rev50_count)],
+            planner_cmd=[str(impl_ok), str(root / "planner50-unused"), "{prompt}"],
+            planner_model="planner-root", impl_model="impl-alpha", rev_model="rev-beta",
+        )
+        r50_initial = _run("phase2", "--repo", str(w50), "--config", str(c50_initial), env=git_env)
+        tail50 = rl_mod._read_journal_tail_strict(w50 / ".pipeline" / FEATURE / "journal.md")[1]
+        state50 = json.loads(_state_path(w50).read_text())
+        state50["invocations"].insert(0, None)  # malformed entries must not hide later valid contributors
+        _write_state(w50, state50)
+        c50_collision = _mk_config(
+            root, "t50-collision", [str(impl_ok), str(root / "impl50-blocked"), "{prompt}"],
+            [str(rev_reject_then_fail), str(rev50_count)],
+            planner_cmd=[str(impl_ok), str(root / "planner50-unused"), "{prompt}"],
+            planner_model="planner-root", impl_model="impl-beta", rev_model="IMPL-ALPHA",
+        )
+        r50_resume = _run("resume", "--repo", str(w50), "--feature", FEATURE, "--config", str(c50_collision), env=git_env)
+        r50_bg = _run("resume", "--repo", str(w50), "--feature", FEATURE, "--config", str(c50_collision), "--background", env=git_env)
+        r50_phase2 = _run("phase2", "--repo", str(w50), "--config", str(c50_collision), env=git_env)
+        blocked50 = (r50_resume, r50_bg, r50_phase2)
+        rev50_calls = rev50_count.read_text() if rev50_count.exists() else "0"
+        impl50_blocked_count = root / "impl50-blocked"
+        check("50-t1-cross-resume-impl-reviewer-collision-all-entrypoints-mixed-history",
+              r50_initial.returncode in (-15, 143) and rev50_calls == "1"
+              and impl50_initial_count.read_text() == "2" and tail50 == "review→impl · failed"
+              and all(r.returncode == 4 and "model-separation" in r.stderr
+                      and "impl" in r.stderr and "impl-alpha" in r.stderr for r in blocked50)
+              and "RUN_STARTED" not in r50_bg.stdout and rev50_calls == "1"
+              and not impl50_blocked_count.exists(),
+              f"initial={r50_initial.returncode}/{r50_initial.stderr} tail={tail50} calls={rev50_calls} "
+              f"impl_calls={impl50_initial_count.read_text() if impl50_initial_count.exists() else None} "
+              f"blocked={[(r.returncode, r.stdout, r.stderr) for r in blocked50]}")
+
+        # 51. T2: historical planner collisions block review-plan and resume --answer before any commit/CLI.
+        w51a = _mk_fixture(root, "t51a", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        _write_state(w51a, {"status": "error", "feature": FEATURE, "exit_code": 4,
+                            "invocations": [{"role": "planner", "model_id": "planner-old"}]})
+        q51a = root / "q51a.txt"
+        q51a.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c51a = _mk_config(root, "t51a", [str(impl_ok), str(root / "impl51a"), "{prompt}"],
+                          [str(rev_queue), str(q51a)], rev_model="PLANNER-OLD")
+        r51a = _run("review-plan", "--repo", str(w51a), "--config", str(c51a), env=git_env)
+
+        w51b = _mk_fixture(root, "t51b", stage="blocked", tail_trans="plan→human · blocked",
+                           pin_approved_blob=False, planner_model="frontier-a", git_env=git_env)
+        _write_state(w51b, {"status": "needs_human", "feature": FEATURE, "exit_code": 3})
+        head51b = _git(w51b, "rev-parse", "HEAD", env=git_env)
+        q51b = root / "q51b.txt"
+        q51b.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c51b = _mk_config(
+            root, "t51b", [str(impl_ok), str(root / "impl51b"), "{prompt}"],
+            [str(rev_queue), str(q51b)], planner_cmd=[str(impl_ok), str(root / "planner51b-unused"), "{prompt}"],
+            planner_model="planner-live", impl_model="cheap-c", rev_model="FRONTIER-A",
+        )
+        r51b = _run("resume", "--repo", str(w51b), "--feature", FEATURE, "--answer", "Use JSON",
+                    "--config", str(c51b), env=git_env)
+        check("51-t2-historical-planner-collision-review-plan-and-answer-precommit",
+              r51a.returncode == 4 and "model-separation" in r51a.stderr
+              and "planner" in r51a.stderr and "planner-old" in r51a.stderr
+              and q51a.read_text() == "VERDICT: ACCEPT | CAUSE: none\n"
+              and r51b.returncode == 4 and "model-separation" in r51b.stderr
+              and "planner" in r51b.stderr and "frontier-a" in r51b.stderr
+              and _git(w51b, "rev-parse", "HEAD", env=git_env) == head51b
+              and not (w51b / ".pipeline" / FEATURE / "human-answers.md").exists()
+              and q51b.read_text() == "VERDICT: ACCEPT | CAUSE: none\n",
+              f"r51a={r51a.returncode}/{r51a.stderr} r51b={r51b.returncode}/{r51b.stderr}")
+
+        # 52. T3a: historical impl collisions block review-plan and history-preserving run retries.
+        planner_frontier = stubs / "planner-frontier.py"
+        _write_exe(planner_frontier, """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+feat = sys.argv[1]
+p = Path(".pipeline") / feat / "plan.md"
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(
+    f"---\\nfeature: {feat}\\nplanner_model: frontier-a\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
+    "## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. Create delivered.txt\\n"
+    "## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt exists\\n",
+    encoding="utf-8",
+)
+print("Plan authored.")
+""")
+        w52 = _mk_fixture(root, "t52", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        _write_state(w52, {"status": "error", "feature": FEATURE, "exit_code": 4,
+                           "invocations": [{"role": "impl", "model_id": "impl-old", "rc": 1}]})
+        q52 = root / "q52.txt"
+        q52.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c52 = _mk_config(
+            root, "t52", [str(impl_ok), str(root / "impl52"), "{prompt}"],
+            [str(rev_queue), str(q52)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="IMPL-OLD",
+        )
+        r52_review = _run("review-plan", "--repo", str(w52), "--config", str(c52), env=git_env)
+        r52_run = _run("run", "--repo", str(w52), "--feature", FEATURE, "--config", str(c52), env=git_env)
+        r52_bg = _run("run", "--repo", str(w52), "--feature", FEATURE, "--config", str(c52), "--background", env=git_env)
+        check("52-t3-review-plan-and-history-preserving-run-retry-collision",
+              all(r.returncode == 4 and "model-separation" in r.stderr
+                  and "impl" in r.stderr and "impl-old" in r.stderr for r in (r52_review, r52_run, r52_bg))
+              and "RUN_STARTED" not in r52_bg.stdout
+              and q52.read_text() == "VERDICT: ACCEPT | CAUSE: none\n",
+              f"results={[(r.returncode, r.stdout, r.stderr) for r in (r52_review, r52_run, r52_bg)]}")
+
+        # 53. T3b: the paired genuinely-fresh run resets accepted stale history and proceeds.
+        w53 = _mk_fresh_repo(root, "t53", git_env=git_env)
+        _write_state(w53, {"status": "accept", "feature": FEATURE, "exit_code": 0,
+                           "step": "review", "invocations": [{"role": "impl", "model_id": "impl-old"}]})
+        q53 = root / "q53.txt"
+        q53.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c53 = _mk_config(
+            root, "t53", [str(impl_ok), str(root / "impl53"), "{prompt}"],
+            [str(rev_queue), str(q53)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="IMPL-OLD",
+        )
+        r53 = _run("run", "--repo", str(w53), "--feature", FEATURE, "--idea", "fresh reset",
+                   "--config", str(c53), env=git_env)
+        inv53 = json.loads(_state_path(w53).read_text()).get("invocations", [])
+
+        w53b = _mk_fresh_repo(root, "t53b", git_env=git_env)
+        _write_state(w53b, {"status": "error", "feature": "another-feature", "exit_code": 4,
+                            "invocations": [{"role": "impl", "model_id": "impl-old"}]})
+        q53.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        r53b = _run("run", "--repo", str(w53b), "--feature", FEATURE, "--idea", "fresh other-feature reset",
+                    "--config", str(c53), env=git_env)
+        inv53b = json.loads(_state_path(w53b).read_text()).get("invocations", [])
+        check("53-t3-fresh-run-resets-accepted-or-other-feature-stale-history",
+              r53.returncode == 0 and "PHASE2 ACCEPT" in r53.stdout
+              and len(inv53) == 4 and all(i.get("model_id") != "impl-old" for i in inv53)
+              and r53b.returncode == 0 and len(inv53b) == 4
+              and all(i.get("model_id") != "impl-old" for i in inv53b),
+              f"r53={r53.returncode}/{r53.stderr} inv={inv53} "
+              f"r53b={r53b.returncode}/{r53b.stderr} inv53b={inv53b}")
+
+        # 54. T4: the non-colliding swap must execute a fresh Step 3 and Step 4, not skip rework.
+        q54 = root / "q54.txt"
+        q54.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        impl54_count = root / "impl54"
+        impl54_count.write_text("1", encoding="utf-8")  # next stub call writes distinct round-2 content
+        c54 = _mk_config(
+            root, "t54", [str(impl_ok), str(impl54_count), "{prompt}"],
+            [str(rev_queue), str(q54)], planner_cmd=[str(impl_ok), str(root / "planner54-unused"), "{prompt}"],
+            planner_model="planner-root", impl_model="impl-gamma", rev_model="rev-delta",
+        )
+        r54 = _run("resume", "--repo", str(w50), "--feature", FEATURE, "--config", str(c54), env=git_env)
+        state54 = json.loads(_state_path(w50).read_text())
+        inv54 = state54.get("invocations") or []
+        check("54-t4-non-colliding-resume-quota-swap-succeeds",
+              r54.returncode == 0 and "PHASE2 ACCEPT" in r54.stdout and q54.read_text() == ""
+              and impl54_count.read_text() == "2"
+              and any(isinstance(i, dict) and i.get("role") == "impl" and i.get("model_id") == "impl-gamma" and i.get("rc") == 0 for i in inv54)
+              and any(isinstance(i, dict) and i.get("role") == "review" and i.get("model_id") == "rev-delta" and i.get("rc") == 0 for i in inv54)
+              and state54.get("status") == "accept" and state54.get("step_started_at"),
+              f"r54={r54.returncode}/{r54.stderr} impl_calls={impl54_count.read_text() if impl54_count.exists() else None} "
+              f"state={state54}")
+
+        # 55. T6a: stopped legacy state has null heartbeat fields; legacy review-plan/phase2 still run.
+        w55 = _mk_fixture(root, "t55", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        state55_path = _write_state(w55, {"status": "accept", "feature": FEATURE, "step": "review", "exit_code": 0})
+        log55 = state55_path.parent / "run.log"
+        log55.write_text("legacy log\n", encoding="utf-8")
+        os.utime(log55, (time.time() - 60, time.time() - 60))
+        s55j = _run("status", "--repo", str(w55), "--feature", FEATURE, "--json", env=git_env)
+        s55h = _run("status", "--repo", str(w55), "--feature", FEATURE, env=git_env)
+        obj55 = json.loads(s55j.stdout) if s55j.returncode == 0 else {}
+        q55 = root / "q55.txt"
+        q55.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c55 = _mk_config(root, "t55", [str(impl_ok), str(root / "impl55"), "{prompt}"],
+                         [str(rev_queue), str(q55)])
+        r55_review = _run("review-plan", "--repo", str(w55), "--config", str(c55), env=git_env)
+        r55_phase2 = _run("phase2", "--repo", str(w55), "--config", str(c55), env=git_env)
+        status55_line = s55h.stdout.splitlines()[0] if s55h.stdout else ""
+        check("55-t6-stopped-legacy-state-null-heartbeat-and-compatible-commands",
+              s55j.returncode == 0 and s55h.returncode == 0 and obj55.get("alive") is False
+              and "step_elapsed_s" in obj55 and obj55["step_elapsed_s"] is None
+              and "log_idle_s" in obj55 and obj55["log_idle_s"] is None
+              and obj55.get("invocations") == [] and "elapsed=" not in status55_line and "idle=" not in status55_line
+              and r55_review.returncode == 0 and r55_phase2.returncode == 0,
+              f"obj={obj55} human={s55h.stdout!r} review={r55_review.returncode}/{r55_review.stderr} "
+              f"phase2={r55_phase2.returncode}/{r55_phase2.stderr}")
+
+        # 56. T6b: live legacy state without step_started_at reports only log idle time.
+        w56 = _mk_fresh_repo(root, "t56", git_env=git_env)
+        state56_path = _write_state(w56, {"status": "running", "feature": FEATURE, "step": "plan", "pid": os.getpid()})
+        log56 = state56_path.parent / "run.log"
+        log56.write_text("live legacy log\n", encoding="utf-8")
+        os.utime(log56, (time.time() - 45, time.time() - 45))
+        s56j = _run("status", "--repo", str(w56), "--feature", FEATURE, "--json", env=git_env)
+        s56h = _run("status", "--repo", str(w56), "--feature", FEATURE, env=git_env)
+        obj56 = json.loads(s56j.stdout) if s56j.returncode == 0 else {}
+        line56 = s56h.stdout.splitlines()[0] if s56h.stdout else ""
+        check("56-t6-live-legacy-state-reports-only-log-idle",
+              obj56.get("alive") is True and obj56.get("status") == "running"
+              and "step_elapsed_s" in obj56 and obj56["step_elapsed_s"] is None
+              and isinstance(obj56.get("log_idle_s"), int)
+              and obj56.get("log_idle_s") >= 0 and obj56.get("invocations") == []
+              and " idle=" in line56 and " elapsed=" not in line56,
+              f"obj={obj56} human={s56h.stdout!r}")
+
+        # 57. T7: step transitions refresh timestamps while invocation/pid/terminal writes preserve them.
+        heartbeat_dir = root / "heartbeat-state"
+        original_utc_now = rl_mod._utc_now
+        try:
+            def _state_at(ts, **fields):
+                rl_mod._utc_now = lambda: ts
+                rl_mod._update_run_state(heartbeat_dir, **fields)
+                return json.loads((heartbeat_dir / "state.json").read_text())
+
+            h0 = _state_at("2026-01-01T00:00:00Z", status="running", step="")
+            h0_pid = _state_at("2026-01-01T00:00:01Z", pid=1234)
+            h1 = _state_at("2026-01-01T00:01:00Z", step="plan")
+            h2 = _state_at("2026-01-01T00:02:00Z", step="plan-review")
+            h3 = _state_at("2026-01-01T00:03:00Z", step="impl")
+            h3_usage = _state_at("2026-01-01T00:03:30Z", invocations=[{"role": "impl", "model_id": "cheap-c"}])
+            h4 = _state_at("2026-01-01T00:04:00Z", step="verify")
+            h5 = _state_at("2026-01-01T00:05:00Z", step="review")
+            h5_done = _state_at("2026-01-01T00:06:00Z", status="accept", exit_code=0)
+            # Restarting the same step must still refresh the timestamp on non-running -> running.
+            h6 = _state_at("2026-01-01T00:07:00Z", status="running", step="review")
+        finally:
+            rl_mod._utc_now = original_utc_now
+        check("57-t7-step-started-at-transitions-and-non-step-preservation",
+              h0.get("step_started_at") == "2026-01-01T00:00:00Z"
+              and h0_pid.get("step_started_at") == h0["step_started_at"]
+              and [h1.get("step_started_at"), h2.get("step_started_at"), h3.get("step_started_at"),
+                   h4.get("step_started_at"), h5.get("step_started_at")] == [
+                       "2026-01-01T00:01:00Z", "2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z",
+                       "2026-01-01T00:04:00Z", "2026-01-01T00:05:00Z"]
+              and h3_usage.get("step_started_at") == h3["step_started_at"]
+              and h5_done.get("step_started_at") == h5["step_started_at"]
+              and h6.get("step_started_at") == "2026-01-01T00:07:00Z",
+              f"states={[h0, h0_pid, h1, h2, h3, h3_usage, h4, h5, h5_done, h6]}")
+
+        # 58. T8: backdated live step/log timestamps produce deterministic increasing elapsed metrics.
+        state56 = json.loads(state56_path.read_text())
+        state56["step_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 120))
+        state56_path.write_text(json.dumps(state56), encoding="utf-8")
+        os.utime(log56, (time.time() - 90, time.time() - 90))
+        s58a = json.loads(_run("status", "--repo", str(w56), "--feature", FEATURE, "--json", env=git_env).stdout)
+        h58a = _run("status", "--repo", str(w56), "--feature", FEATURE, env=git_env).stdout.splitlines()[0]
+        state56["step_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 240))
+        state56_path.write_text(json.dumps(state56), encoding="utf-8")
+        os.utime(log56, (time.time() - 180, time.time() - 180))
+        s58b = json.loads(_run("status", "--repo", str(w56), "--feature", FEATURE, "--json", env=git_env).stdout)
+        h58b = _run("status", "--repo", str(w56), "--feature", FEATURE, env=git_env).stdout.splitlines()[0]
+        check("58-t8-live-json-human-heartbeat-and-deterministic-backdating",
+              all(isinstance(s.get("step_elapsed_s"), int) and isinstance(s.get("log_idle_s"), int)
+                  and s.get("step_elapsed_s") >= 0 and s.get("log_idle_s") >= 0 for s in (s58a, s58b))
+              and s58b["step_elapsed_s"] > s58a["step_elapsed_s"]
+              and s58b["log_idle_s"] > s58a["log_idle_s"]
+              and " elapsed=" in h58a and " idle=" in h58a and " elapsed=" in h58b and " idle=" in h58b,
+              f"a={s58a}/{h58a!r} b={s58b}/{h58b!r}")
+
+        # 59. T9: a live run with no run.log keeps elapsed but cleanly omits idle.
+        w59 = _mk_fresh_repo(root, "t59", git_env=git_env)
+        _write_state(w59, {
+            "status": "running", "feature": FEATURE, "step": "impl", "pid": os.getpid(),
+            "step_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30)),
+        })
+        s59j = _run("status", "--repo", str(w59), "--feature", FEATURE, "--json", env=git_env)
+        s59h = _run("status", "--repo", str(w59), "--feature", FEATURE, env=git_env)
+        obj59 = json.loads(s59j.stdout) if s59j.returncode == 0 else {}
+        line59 = s59h.stdout.splitlines()[0] if s59h.stdout else ""
+        check("59-t9-live-missing-log-omits-idle-cleanly",
+              obj59.get("alive") is True and isinstance(obj59.get("step_elapsed_s"), int)
+              and obj59.get("step_elapsed_s") >= 0
+              and "log_idle_s" in obj59 and obj59["log_idle_s"] is None
+              and " elapsed=" in line59 and " idle=" not in line59,
+              f"obj={obj59} human={s59h.stdout!r}")
+
+        # 60. T10: every stopped/completed state suppresses both metrics and human suffixes.
+        results60 = []
+        for terminal_status in ("accept", "blocked", "error", "stopped_by_user"):
+            _write_state(w55, {
+                "status": terminal_status, "feature": FEATURE, "step": "review", "exit_code": 0,
+                "step_started_at": "2020-01-01T00:00:00Z",
+            })
+            rj = _run("status", "--repo", str(w55), "--feature", FEATURE, "--json", env=git_env)
+            rh = _run("status", "--repo", str(w55), "--feature", FEATURE, env=git_env)
+            obj = json.loads(rj.stdout) if rj.returncode == 0 else {}
+            line = rh.stdout.splitlines()[0] if rh.stdout else ""
+            results60.append(
+                obj.get("alive") is False
+                and "step_elapsed_s" in obj and obj["step_elapsed_s"] is None
+                and "log_idle_s" in obj and obj["log_idle_s"] is None
+                and "elapsed=" not in line and "idle=" not in line
+            )
+        check("60-t10-completed-stopped-heartbeat-null-and-legacy-human-status", all(results60),
+              f"results={results60}")
+
+        # 61. Review regression: foreign-feature invocations and usage reset together, while
+        # newly-recorded target-feature contributors remain visible to subsequent guards.
+        direct61_dir = root / "t61-direct-state"
+        direct61_dir.mkdir()
+        (direct61_dir / "state.json").write_text(json.dumps({
+            "feature": "foreign-feature", "status": "error",
+            "invocations": [{"role": "impl", "model_id": "foreign-impl"}],
+            "usage_summary": {"invocations": 99},
+        }), encoding="utf-8")
+        idx61 = rl_mod._start_invocation_usage(
+            direct61_dir, "phase2", "impl", "impl-alpha", feature=FEATURE,
+        )
+        direct61 = json.loads((direct61_dir / "state.json").read_text())
+        direct61_err = io.StringIO()
+        direct61_rc = 0
+        try:
+            with contextlib.redirect_stderr(direct61_err):
+                rl_mod._check_historical_model_separation(
+                    "IMPL-ALPHA", direct61, FEATURE, contributors=(("impl", "impl-beta"),),
+                )
+        except SystemExit as exc:
+            direct61_rc = exc.code
+
+        w61 = _mk_fixture(root, "t61", git_env=git_env)
+        _write_state(w61, {
+            "feature": "foreign-feature", "status": "error", "exit_code": 4,
+            "invocations": [{"role": "impl", "model_id": "foreign-reviewer"}],
+            "usage_summary": {"invocations": 99},
+        })
+        q61 = root / "q61.txt"
+        q61.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c61 = _mk_config(
+            root, "t61", [str(impl_ok), str(root / "impl61"), "{prompt}"],
+            [str(rev_queue), str(q61)], impl_model="impl-alpha", rev_model="FOREIGN-REVIEWER",
+        )
+        r61 = _run("phase2", "--repo", str(w61), "--config", str(c61), env=git_env)
+        state61 = json.loads(_state_path(w61).read_text())
+        inv61 = state61.get("invocations") or []
+
+        w61b = _mk_fixture(root, "t61b", tail_trans="plan→plan-review · completed",
+                           pin_approved_blob=False, git_env=git_env)
+        _write_state(w61b, {
+            "feature": "foreign-feature", "status": "error", "exit_code": 4,
+            "invocations": [{"role": "impl", "model_id": "foreign-reviewer"}],
+            "usage_summary": {"invocations": 99},
+        })
+        q61b = root / "q61b.txt"
+        q61b.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c61b = _mk_config(
+            root, "t61b", [str(impl_ok), str(root / "impl61b"), "{prompt}"],
+            [str(rev_queue), str(q61b)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="FOREIGN-REVIEWER",
+        )
+        r61b = _run("run", "--repo", str(w61b), "--feature", FEATURE,
+                    "--config", str(c61b), env=git_env)
+        state61b = json.loads(_state_path(w61b).read_text())
+        inv61b = state61b.get("invocations") or []
+        check("61-foreign-feature-history-resets-without-hiding-new-contributors",
+              idx61 == 0 and direct61.get("feature") == FEATURE
+              and [(i.get("role"), i.get("model_id")) for i in direct61.get("invocations", [])] == [("impl", "impl-alpha")]
+              and (direct61.get("usage_summary") or {}).get("invocations") == 1
+              and direct61_rc == 4 and "model-separation" in direct61_err.getvalue()
+              and "impl-alpha" in direct61_err.getvalue()
+              and r61.returncode == 0 and state61.get("feature") == FEATURE
+              and [i.get("role") for i in inv61] == ["impl", "review"]
+              and (state61.get("usage_summary") or {}).get("invocations") == 2
+              and r61b.returncode == 0 and "PHASE2 ACCEPT" in r61b.stdout
+              and state61b.get("feature") == FEATURE
+              and [i.get("role") for i in inv61b] == ["plan_review", "impl", "review"]
+              and (state61b.get("usage_summary") or {}).get("invocations") == 3,
+              f"direct={direct61} guard={direct61_rc}/{direct61_err.getvalue()!r} "
+              f"phase2={r61.returncode}/{r61.stderr} state={state61} "
+              f"run={r61b.returncode}/{r61b.stderr} state61b={state61b}")
+
+        # 62. Review regression: a fresh foreground attempt must clear the previous run's
+        # successful exit_code before Step 1, so an interrupted planner remains retry history.
+        planner_interrupt = stubs / "planner-interrupt-parent.py"
+        _write_exe(planner_interrupt, """#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+counter = Path(sys.argv[1])
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+os.kill(os.getppid(), signal.SIGKILL)
+time.sleep(1)
+sys.exit(1)
+""")
+        w62 = _mk_fresh_repo(root, "t62", git_env=git_env)
+        _write_state(w62, {
+            "status": "accept", "feature": FEATURE, "exit_code": 0,
+            "invocations": [{"role": "impl", "model_id": "completed-old-impl"}],
+        })
+        planner62_count = root / "planner62-count"
+        c62_initial = _mk_config(
+            root, "t62-initial", [str(impl_ok), str(root / "impl62-initial"), "{prompt}"],
+            [str(rev_queue), str(root / "q62-initial.txt")],
+            planner_cmd=[str(planner_interrupt), str(planner62_count), "{prompt}"],
+            planner_model="planner-p1", impl_model="impl-initial", rev_model="rev-safe",
+        )
+        r62_interrupted = _run(
+            "run", "--repo", str(w62), "--feature", FEATURE, "--idea", "interrupt fresh planner",
+            "--config", str(c62_initial), env=git_env,
+        )
+        state62_interrupted = json.loads(_state_path(w62).read_text())
+        q62 = root / "q62.txt"
+        q62.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c62_retry = _mk_config(
+            root, "t62-retry", [str(impl_ok), str(root / "impl62-retry"), "{prompt}"],
+            [str(rev_queue), str(q62)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="planner-p2", impl_model="impl-beta", rev_model="PLANNER-P1",
+        )
+        r62_retry = _run(
+            "run", "--repo", str(w62), "--feature", FEATURE, "--idea", "retry interrupted planner",
+            "--config", str(c62_retry), env=git_env,
+        )
+        state62_retry = json.loads(_state_path(w62).read_text())
+        inv62 = state62_retry.get("invocations") or []
+        check("62-interrupted-fresh-foreground-retry-preserves-planner-history",
+              r62_interrupted.returncode in (-9, 137)
+              and state62_interrupted.get("status") == "running"
+              and "exit_code" in state62_interrupted and state62_interrupted["exit_code"] is None
+              and [(i.get("role"), i.get("model_id")) for i in state62_interrupted.get("invocations", [])] == [("planner", "planner-p1")]
+              and r62_retry.returncode == 4 and "model-separation" in r62_retry.stderr
+              and "planner" in r62_retry.stderr and "planner-p1" in r62_retry.stderr
+              and planner62_count.read_text() == "1"
+              and [(i.get("role"), i.get("model_id")) for i in inv62] == [("planner", "planner-p1")]
+              and q62.read_text() == "VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n",
+              f"interrupted={r62_interrupted.returncode}/{r62_interrupted.stderr} state={state62_interrupted} "
+              f"retry={r62_retry.returncode}/{r62_retry.stderr} inv62={inv62}")
+
+        # 63. Review regression: partial fresh state (no feature) must be reset using the
+        # parent's preservation decision in both foreground and detached background modes.
+        partial63 = {
+            "status": "error", "exit_code": 4,
+            "invocations": [{"role": "impl", "model_id": "impl-old"}],
+        }
+        w63_fg = _mk_fresh_repo(root, "t63-fg", git_env=git_env)
+        _write_state(w63_fg, partial63)
+        q63_fg = root / "q63-fg.txt"
+        q63_fg.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c63_fg = _mk_config(
+            root, "t63-fg", [str(impl_ok), str(root / "impl63-fg"), "{prompt}"],
+            [str(rev_queue), str(q63_fg)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="IMPL-OLD",
+        )
+        r63_fg = _run(
+            "run", "--repo", str(w63_fg), "--feature", FEATURE, "--idea", "fresh partial foreground",
+            "--config", str(c63_fg), env=git_env,
+        )
+        state63_fg = json.loads(_state_path(w63_fg).read_text())
+        inv63_fg = state63_fg.get("invocations") or []
+
+        w63_bg = _mk_fresh_repo(root, "t63-bg", git_env=git_env)
+        _write_state(w63_bg, partial63)
+        q63_bg = root / "q63-bg.txt"
+        q63_bg.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c63_bg = _mk_config(
+            root, "t63-bg", [str(impl_ok), str(root / "impl63-bg"), "{prompt}"],
+            [str(rev_queue), str(q63_bg)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="IMPL-OLD",
+        )
+        r63_bg = _run(
+            "run", "--repo", str(w63_bg), "--feature", FEATURE, "--idea", "fresh partial background",
+            "--config", str(c63_bg), "--background", env=git_env,
+        )
+        state63_bg = {}
+        for _ in range(100):
+            r63_status = _run("status", "--repo", str(w63_bg), "--feature", FEATURE, "--json", env=git_env)
+            if r63_status.returncode == 0:
+                state63_bg = json.loads(r63_status.stdout)
+                if not state63_bg.get("alive") and state63_bg.get("status") not in ("starting", "running"):
+                    break
+            time.sleep(0.05)
+        inv63_bg = state63_bg.get("invocations") or []
+        check("63-fresh-partial-state-resets-consistently-foreground-and-background",
+              r63_fg.returncode == 0 and "PHASE2 ACCEPT" in r63_fg.stdout
+              and [i.get("role") for i in inv63_fg] == ["planner", "plan_review", "impl", "review"]
+              and all(i.get("model_id") != "impl-old" for i in inv63_fg)
+              and r63_bg.returncode == 0 and "RUN_STARTED" in r63_bg.stdout
+              and state63_bg.get("status") == "accept" and state63_bg.get("exit_code") == 0
+              and [i.get("role") for i in inv63_bg] == ["planner", "plan_review", "impl", "review"]
+              and all(i.get("model_id") != "impl-old" for i in inv63_bg),
+              f"fg={r63_fg.returncode}/{r63_fg.stderr} state_fg={state63_fg} "
+              f"bg={r63_bg.returncode}/{r63_bg.stdout}/{r63_bg.stderr} state_bg={state63_bg}")
+
+        # 64. Review regression: dirty-trunk foreground startup failure must NOT clobber prior accepted
+        # state into status="error", so cleaning the trunk and retrying resets stale history and succeeds;
+        # also verify stale pid file does not mask live foreground pid and accepted state suppresses log_idle_s.
+        w64 = _mk_fresh_repo(root, "t64", git_env=git_env)
+        initial64_state = {
+            "status": "accept", "feature": FEATURE, "exit_code": 0,
+            "invocations": [{"role": "impl", "model_id": "old-impl"}],
+        }
+        state64_p = _write_state(w64, initial64_state)
+        dirty64 = w64 / "untracked-dirty.txt"
+        dirty64.write_text("dirty\n", encoding="utf-8")
+        q64 = root / "q64.txt"
+        q64.write_text("VERDICT: ACCEPT | CAUSE: none\nVERDICT: ACCEPT | CAUSE: none\n")
+        c64 = _mk_config(
+            root, "t64", [str(impl_ok), str(root / "impl64"), "{prompt}"],
+            [str(rev_queue), str(q64)], planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="OLD-IMPL",
+        )
+        r64_dirty = _run(
+            "run", "--repo", str(w64), "--feature", FEATURE, "--idea", "dirty startup retry",
+            "--config", str(c64), env=git_env,
+        )
+        state64_after_dirty = json.loads(state64_p.read_text())
+        dirty64.unlink()
+        r64_clean = _run(
+            "run", "--repo", str(w64), "--feature", FEATURE, "--idea", "dirty startup retry",
+            "--config", str(c64), env=git_env,
+        )
+        state64_after_clean = json.loads(state64_p.read_text())
+        inv64 = state64_after_clean.get("invocations") or []
+
+        # Stale pid file vs live foreground state.json pid, plus accepted status with live pid suppressing log_idle_s.
+        (state64_p.parent / "pid").write_text("999999\n", encoding="utf-8")
+        log64 = state64_p.parent / "run.log"
+        log64.write_text("bg log\n", encoding="utf-8")
+        os.utime(log64, (time.time() - 30, time.time() - 30))
+        _write_state(w64, {
+            "status": "running", "feature": FEATURE, "step": "impl", "pid": os.getpid(),
+            "step_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 40)),
+        })
+        s64_fg_live = json.loads(_run("status", "--repo", str(w64), "--feature", FEATURE, "--json", env=git_env).stdout)
+        _write_state(w64, {
+            "status": "accept", "feature": FEATURE, "step": "review", "pid": os.getpid(), "exit_code": 0,
+            "step_started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 40)),
+        })
+        s64_acc_live_j = json.loads(_run("status", "--repo", str(w64), "--feature", FEATURE, "--json", env=git_env).stdout)
+        s64_acc_live_h = _run("status", "--repo", str(w64), "--feature", FEATURE, env=git_env).stdout.splitlines()[0]
+        check("64-dirty-foreground-startup-leaves-accepted-history-resettable",
+              r64_dirty.returncode == 4 and "dirty" in r64_dirty.stderr.lower()
+              and state64_after_dirty == initial64_state
+              and r64_clean.returncode == 0 and "PHASE2 ACCEPT" in r64_clean.stdout
+              and [i.get("role") for i in inv64] == ["planner", "plan_review", "impl", "review"]
+              and all(i.get("model_id") != "old-impl" for i in inv64)
+              and s64_fg_live.get("alive") is True and s64_fg_live.get("status") == "running"
+              and isinstance(s64_fg_live.get("step_elapsed_s"), int) and isinstance(s64_fg_live.get("log_idle_s"), int)
+              and s64_acc_live_j.get("status") == "accept" and s64_acc_live_j.get("step_elapsed_s") is None
+              and s64_acc_live_j.get("log_idle_s") is None and "idle=" not in s64_acc_live_h,
+              f"dirty={r64_dirty.returncode}/{r64_dirty.stderr} state_dirty={state64_after_dirty} "
+              f"clean={r64_clean.returncode}/{r64_clean.stdout}/{r64_clean.stderr} inv64={inv64} "
+              f"fg_live={s64_fg_live} acc_live={s64_acc_live_j}/{s64_acc_live_h!r}")
 
     print(f"---\n{passed}/{passed + failed} cases passed ({failed} failed)")
     return 0 if failed == 0 else 1

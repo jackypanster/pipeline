@@ -1103,7 +1103,17 @@ def _aggregate_usage_summary(invocations):
     }
 
 
-def _start_invocation_usage(state_dir, phase, role, model_id):
+def _state_has_foreign_feature(state, feature):
+    prior_feature = state.get("feature") if isinstance(state, dict) else None
+    return bool(
+        feature
+        and isinstance(prior_feature, str)
+        and prior_feature.strip()
+        and prior_feature != feature
+    )
+
+
+def _start_invocation_usage(state_dir, phase, role, model_id, feature=None):
     """Persist an in-flight invocation record before spawning the CLI so SIGTERM/SIGKILL never erases it."""
     if not state_dir:
         return None
@@ -1116,7 +1126,8 @@ def _start_invocation_usage(state_dir, phase, role, model_id):
                 cur = loaded
         except Exception:
             cur = {}
-    invs = cur.get("invocations")
+    foreign_history = _state_has_foreign_feature(cur, feature)
+    invs = [] if foreign_history else cur.get("invocations")
     if not isinstance(invs, list):
         invs = []
     idx = len(invs)
@@ -1131,11 +1142,15 @@ def _start_invocation_usage(state_dir, phase, role, model_id):
             "usage": None,
         }
     )
-    _update_run_state(
-        state_dir,
-        invocations=invs,
-        usage_summary=_aggregate_usage_summary(invs),
-    )
+    fields = {
+        "invocations": invs,
+        "usage_summary": _aggregate_usage_summary(invs),
+    }
+    if foreign_history:
+        # The run directory is shared on disk, but contributors from another feature are not
+        # current-feature history. Reset both views atomically before recording this invocation.
+        fields["feature"] = feature
+    _update_run_state(state_dir, **fields)
     return idx
 
 
@@ -1257,9 +1272,9 @@ def _invoke_agent(role_cfg, prompt_text, cwd):
         return rc, clean_out, err, timed_out, usage
 
 
-def _invoke_and_record(role_cfg, prompt_text, cwd, state_dir, phase, role):
+def _invoke_and_record(role_cfg, prompt_text, cwd, state_dir, phase, role, feature=None):
     global _ACTIVE_INVOCATION
-    idx = _start_invocation_usage(state_dir, phase, role, role_cfg["model_id"])
+    idx = _start_invocation_usage(state_dir, phase, role, role_cfg["model_id"], feature=feature)
     _ACTIVE_INVOCATION = (
         {"state_dir": state_dir, "idx": idx}
         if state_dir and idx is not None
@@ -1304,6 +1319,75 @@ def _check_model_separation(reviewer_model, planner_model, implementer_model=Non
             _die(4, "model-separation failed: implementer model_id is empty")
         if rm == im:
             _die(4, f"model-separation failed: reviewer ({reviewer_model}) == implementer ({implementer_model})")
+
+
+def _read_run_state(state_dir):
+    """Return a prior state object, treating absent or malformed state as empty legacy state."""
+    if not state_dir:
+        return {}
+    try:
+        loaded = json.loads((Path(state_dir) / "state.json").read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _historical_contributors(state, feature):
+    """Extract valid planner/impl contributors without letting one malformed entry poison history."""
+    if not isinstance(state, dict):
+        return []
+    if _state_has_foreign_feature(state, feature):
+        return []
+    invocations = state.get("invocations")
+    if not isinstance(invocations, list):
+        return []
+    contributors = []
+    for entry in invocations:
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        model_id = entry.get("model_id")
+        if role not in ("planner", "impl") or not isinstance(model_id, str) or not model_id.strip():
+            continue
+        contributors.append((role, model_id.strip()))
+    return contributors
+
+
+def _check_historical_model_separation(reviewer_model, state, feature, contributors=()):
+    """Fail closed when the active reviewer exactly matches any current or historical contributor."""
+    rm = _norm_model(reviewer_model)
+    if not rm:
+        _die(4, "model-separation failed: reviewer model_id is empty")
+    candidates = _historical_contributors(state, feature) + list(contributors)
+    seen = set()
+    for role, model_id in candidates:
+        if role not in ("planner", "impl") or not isinstance(model_id, str) or not model_id.strip():
+            continue
+        key = (role, _norm_model(model_id))
+        if key in seen:
+            continue
+        seen.add(key)
+        if key[1] == rm:
+            _die(4, f"model-separation failed: reviewer ({reviewer_model}) == {role} ({model_id.strip()})")
+
+
+def _optional_role_model(cfg, role):
+    role_cfg = cfg.get(role) if isinstance(cfg, dict) else None
+    model_id = role_cfg.get("model_id") if isinstance(role_cfg, dict) else None
+    return model_id.strip() if isinstance(model_id, str) and model_id.strip() else None
+
+
+def _run_preserves_history(existing_cur, tail_trans, prior_state, feature):
+    if existing_cur is not None or tail_trans is not None:
+        return True
+    invocations = prior_state.get("invocations") if isinstance(prior_state, dict) else None
+    return bool(
+        isinstance(invocations, list)
+        and invocations
+        and prior_state.get("feature") == feature
+        and prior_state.get("status") != "accept"
+        and prior_state.get("exit_code") != 0
+    )
 
 
 def _read_json(path, exit_code=4):
@@ -1390,7 +1474,12 @@ def _update_run_state(state_dir, **fields):
                 cur = {}
         except Exception:
             cur = {}
+    step_changed = "step" in fields and fields["step"] != cur.get("step")
+    next_status = fields.get("status", cur.get("status"))
+    entering_running = next_status in ("starting", "running") and cur.get("status") not in ("starting", "running")
     cur.update(fields)
+    if (step_changed or entering_running) and "step_started_at" not in fields:
+        cur["step_started_at"] = _utc_now()
     cur["updated_at"] = _utc_now()
     _write_json_atomic(sp, cur)
 
@@ -1644,7 +1733,7 @@ def _ensure_worktree(repo, common_dir, trunk_branch, feature, fetch_remote=False
     return wt_dir, feat_branch
 
 
-def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push, state_dir=None):
+def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push, state_dir=None, config_planner_model=None):
     """Execute ONE Step 2 (plan-review) verdict under an already-held repo lock.
 
     Returns (rc, new_trunk_head, info_dict).
@@ -1663,6 +1752,10 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
 
     planner_model = _resolve_planner_model(planner_model_hint, cur.get("planner_model"), meta.get("planner_model"))
     _check_model_separation(rev_cfg["model_id"], planner_model=planner_model, implementer_model=impl_model)
+    _check_historical_model_separation(
+        rev_cfg["model_id"], _read_run_state(state_dir), feature,
+        contributors=(("planner", planner_model), ("planner", config_planner_model), ("impl", impl_model)),
+    )
 
     rejects = int(cur.get("plan_rejects", 0) or 0)
     if rejects >= MAX_REJECTS:
@@ -1677,7 +1770,7 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
         "(ACCEPT / ACCEPT WITH NITS require CAUSE: none; REJECT requires a non-none CAUSE.)\n\n"
         f"--- BEGIN plan.md (immutable blob {plan_blob}) ---\n{plan_text}\n--- END plan.md ---\n"
     )
-    rc, out, err, timed_out, usage = _invoke_and_record(rev_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="plan_review")
+    rc, out, err, timed_out, usage = _invoke_and_record(rev_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="plan_review", feature=feature)
     if timed_out or rc != 0:
         _die(4, f"reviewer CLI failed (rc={rc}, timed_out={timed_out}): {err.strip()[:300]}")
 
@@ -1761,6 +1854,7 @@ def cmd_review_plan(args, cfg):
             repo, feature, cur, cur_path, trunk, trunk_head,
             rev_cfg, impl_model, args.planner_model, args.push,
             state_dir=_run_dir_for(repo, feature),
+            config_planner_model=_optional_role_model(cfg, "planner"),
         )
         return rc
 
@@ -1871,7 +1965,7 @@ def _ensure_remote_feature_sha(wt_dir, feat_branch, expected_sha):
         _die(4, f"remote {feat_branch} SHA mismatch after push (remote={remote_sha or '<absent>'}, expected={expected_sha})")
 
 
-def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None, state_dir=None):
+def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None, state_dir=None, config_planner_model=None):
     """Run Phase II (Step 3 <-> verify <-> Step 4) under an already-held repo lock."""
     def _emit(**kw):
         if state_cb is not None:
@@ -1890,6 +1984,10 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 
     planner_model = _resolve_planner_model(planner_model_hint, cur.get("planner_model"), meta.get("planner_model"))
     _check_model_separation(rev_cfg["model_id"], planner_model=planner_model, implementer_model=impl_cfg["model_id"])
+    _check_historical_model_separation(
+        rev_cfg["model_id"], _read_run_state(state_dir), feature,
+        contributors=(("planner", planner_model), ("planner", config_planner_model), ("impl", impl_cfg["model_id"])),
+    )
 
     journal_path = repo / ".pipeline" / feature / "journal.md"
     _, tail_trans, tail_by, tail_output = _read_journal_tail_strict(journal_path)
@@ -1912,6 +2010,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             feedback = f"Prior code review feedback ({existing_cr[-1].name}):\n{existing_cr[-1].read_text(encoding='utf-8')}\n"
 
     resume_step4 = (tail_trans == "impl→review · completed")
+    recorded_impl_model = None
     impl_failures = 0
 
     while review_rejects < MAX_REJECTS:
@@ -1932,7 +2031,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             if feedback:
                 impl_prompt += f"\n--- FEEDBACK TO ADDRESS ---\n{feedback}\n"
 
-            rc, out, err, timed_out, impl_usage = _invoke_and_record(impl_cfg, impl_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="impl")
+            rc, out, err, timed_out, impl_usage = _invoke_and_record(impl_cfg, impl_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="impl", feature=feature)
             if timed_out or rc != 0:
                 cur["stage"] = "blocked"
                 _write_json(cur_path, cur)
@@ -2053,7 +2152,10 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             resume_step4 = False
             impl_report = repo / ".pipeline" / feature / "impl-report.md"
             rec_impl_model, rec_sha = _parse_recorded_impl_meta(impl_report, tail_by, tail_output, feat_branch)
-            _check_model_separation(rev_cfg["model_id"], planner_model=planner_model, implementer_model=rec_impl_model)
+            recorded_impl_model = rec_impl_model
+            _check_historical_model_separation(
+                rev_cfg["model_id"], {}, feature, contributors=(("impl", rec_impl_model),),
+            )
             cur_wt_br = _git(wt_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
             after_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
             if cur_wt_br != feat_branch or after_sha != rec_sha or _git(wt_dir, ["status", "--porcelain"]).stdout.strip():
@@ -2124,7 +2226,14 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                 f"--- git diff --stat {base_sha}..{after_sha} ---\n{diff_stat}\n"
                 f"--- git diff {base_sha}..{after_sha} ---\n{full_diff}\n"
             )
-            rrc, rout, rerr, rto, rev_usage = _invoke_and_record(rev_cfg, review_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="review")
+            _check_historical_model_separation(
+                rev_cfg["model_id"], _read_run_state(state_dir), feature,
+                contributors=(
+                    ("planner", planner_model), ("planner", config_planner_model),
+                    ("impl", impl_cfg["model_id"]), ("impl", recorded_impl_model),
+                ),
+            )
+            rrc, rout, rerr, rto, rev_usage = _invoke_and_record(rev_cfg, review_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="review", feature=feature)
             if rto or rrc != 0:
                 _die(4, f"reviewer CLI failed (rc={rrc}, timed_out={rto}): {rerr.strip()[:300]}")
 
@@ -2237,6 +2346,7 @@ def cmd_phase2(args, cfg):
             repo, common_dir, feature, cur, cur_path, trunk, trunk_head,
             impl_cfg, rev_cfg, args.planner_model, verify_timeout, args.push,
             state_dir=_run_dir_for(repo, feature),
+            config_planner_model=_optional_role_model(cfg, "planner"),
         )
 
 
@@ -2341,7 +2451,7 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
             prompt += f"\n--- FRONTMATTER / SCHEMA ERRORS TO FIX ---\n{format_feedback}\n"
 
         _log(f"Step 1 (planner:{plan_cfg['model_id']}) attempt {attempt + 1} for {feature}")
-        rc, out, err, timed_out, plan_usage = _invoke_and_record(plan_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="planner")
+        rc, out, err, timed_out, plan_usage = _invoke_and_record(plan_cfg, prompt, cwd=repo, state_dir=state_dir, phase="phase1", role="planner", feature=feature)
         if timed_out or rc != 0:
             _die(4, f"planner CLI failed (rc={rc}, timed_out={timed_out}): {err.strip()[:300]}")
 
@@ -2420,7 +2530,7 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
     _die(4, "planner failed unexpectedly")
 
 
-def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, answer_text=None, reset_usage=False):
+def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, answer_text=None, reset_usage=False, preserve_history=True):
     """Validate prerequisites synchronously, then detach a background worker process."""
     run_dir = _run_dir_for(repo, feature)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2459,21 +2569,27 @@ def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, 
 
     log_path = run_dir / "run.log"
     state_path = run_dir / "state.json"
+    started_at = _utc_now()
     bg_fields = {
         "status": "starting",
         "feature": feature,
         "repo": str(repo),
-        "started_at": _utc_now(),
+        "started_at": started_at,
+        "step": "",
+        "step_started_at": started_at,
         "log_path": str(log_path),
         "exit_code": None,
         "reason": "",
     }
-    if reset_usage and state_path.is_file():
+    if state_path.is_file():
         try:
             prev = json.loads(state_path.read_text(encoding="utf-8"))
         except Exception:
             prev = {}
-        if isinstance(prev, dict) and (prev.get("status") == "accept" or prev.get("exit_code") == 0 or prev.get("feature") != feature):
+        foreign_history = _state_has_foreign_feature(prev, feature)
+        # cmd_run decides preservation before this function stamps feature/status/exit_code.
+        # Recomputing here would misclassify partial legacy state after those fields change.
+        if foreign_history or (reset_usage and not preserve_history):
             bg_fields["invocations"] = []
             bg_fields["usage_summary"] = _aggregate_usage_summary([])
     _update_run_state(run_dir, **bg_fields)
@@ -2494,26 +2610,15 @@ def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, 
     return 0
 
 
-def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
+def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_history=False, started_flag=None):
     plan_cfg = _validate_role_cfg(cfg, "planner")
     impl_cfg = _validate_role_cfg(cfg, "implementer")
     rev_cfg = _validate_role_cfg(cfg, "reviewer")
     verify_timeout = _validate_positive_finite(args.verify_timeout, "--verify-timeout")
     _check_model_separation(rev_cfg["model_id"], planner_model=plan_cfg["model_id"], implementer_model=impl_cfg["model_id"])
 
-    _install_stop_handler(state_dir)
-    _update_run_state(
-        state_dir,
-        status="running",
-        feature=feature,
-        repo=str(repo),
-        pid=os.getpid(),
-        planner_model=plan_cfg["model_id"],
-        implementer_model=impl_cfg["model_id"],
-        reviewer_model=rev_cfg["model_id"],
-    )
-
     with _repo_lock(repo) as common_dir:
+        prior_state = _read_run_state(state_dir)
         cur_path = repo / ".pipeline" / "current.json"
         trunk, existing_cur = _resolve_trunk_for_run(repo, feature, cur_path)
         trunk_head = _require_clean_trunk(repo, trunk, check_remote=args.push)
@@ -2521,34 +2626,6 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
         journal_path = repo / ".pipeline" / feature / "journal.md"
         _, init_tail_trans, _, _ = _read_journal_tail_strict(journal_path)
         if existing_cur is None:
-            # Preserve prior invocations when retrying a failed/interrupted initial Step 1 before current.json existed,
-            # or when re-running an already-completed feature whose journal already reached review->review/done;
-            # reset only when starting a genuinely fresh run with no journal history.
-            sp = Path(state_dir) / "state.json" if state_dir else None
-            prev_state = {}
-            if sp is not None and sp.is_file():
-                try:
-                    loaded = json.loads(sp.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        prev_state = loaded
-                except Exception:
-                    prev_state = {}
-            prev_invs = prev_state.get("invocations") if isinstance(prev_state.get("invocations"), list) else []
-            keep_prev = (
-                init_tail_trans is not None
-                or (
-                    bool(prev_invs)
-                    and prev_state.get("feature") == feature
-                    and prev_state.get("status") != "accept"
-                    and prev_state.get("exit_code") != 0
-                )
-            )
-            if not keep_prev:
-                _update_run_state(
-                    state_dir,
-                    invocations=[],
-                    usage_summary=_aggregate_usage_summary([]),
-                )
             remote_r = _git(repo, ["config", "--get", "remote.origin.url"], check=False)
             repo_id = remote_r.stdout.strip() if remote_r.returncode == 0 and remote_r.stdout.strip() else str(repo)
             cur = {
@@ -2564,6 +2641,39 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir):
             cur = existing_cur
             if cur.get("planner_model") and _norm_model(cur["planner_model"]) != _norm_model(plan_cfg["model_id"]):
                 _die(4, f"model-separation/config mismatch: current.json planner_model={cur['planner_model']} != runners.json planner.model_id={plan_cfg['model_id']}")
+
+        preserve_history = _run_preserves_history(existing_cur, init_tail_trans, prior_state, feature)
+        if enforce_history or preserve_history:
+            _check_historical_model_separation(
+                rev_cfg["model_id"], prior_state, feature,
+                contributors=(
+                    ("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")),
+                    ("impl", impl_cfg["model_id"]),
+                ),
+            )
+
+        _install_stop_handler(state_dir)
+        started_at = _utc_now()
+        startup_fields = {
+            "status": "running",
+            "feature": feature,
+            "repo": str(repo),
+            "pid": os.getpid(),
+            "step": "",
+            "step_started_at": started_at,
+            "planner_model": plan_cfg["model_id"],
+            "implementer_model": impl_cfg["model_id"],
+            "reviewer_model": rev_cfg["model_id"],
+            # A new attempt is in flight even when the previous attempt completed successfully.
+            # Retaining exit_code=0 here would make a SIGKILL during Step 1 look resettable on retry.
+            "exit_code": None,
+        }
+        if _state_has_foreign_feature(prior_state, feature) or (existing_cur is None and not preserve_history):
+            startup_fields["invocations"] = []
+            startup_fields["usage_summary"] = _aggregate_usage_summary([])
+        _update_run_state(state_dir, **startup_fields)
+        if started_flag is not None:
+            started_flag[0] = True
 
         saved_idea = Path(state_dir) / "idea.md" if state_dir else None
         if idea_text and saved_idea is not None:
@@ -2669,24 +2779,41 @@ def cmd_run(args, cfg):
                 _die(4, f"model-separation/config mismatch: current.json planner_model={existing_cur['planner_model']} != runners.json planner.model_id={plan_cfg['model_id']}")
         journal_path = repo / ".pipeline" / feature / "journal.md"
         _, tail_trans, _, _ = _read_journal_tail_strict(journal_path)
+        prior_state = _read_run_state(_run_dir_for(repo, feature))
+        preserve_history = _run_preserves_history(existing_cur, tail_trans, prior_state, feature)
+        if preserve_history:
+            _check_historical_model_separation(
+                rev_cfg["model_id"], prior_state, feature,
+                contributors=(
+                    ("planner", plan_cfg["model_id"]),
+                    ("planner", existing_cur.get("planner_model") if existing_cur else None),
+                    ("impl", impl_cfg["model_id"]),
+                ),
+            )
         plan_file = repo / ".pipeline" / feature / "plan.md"
         if tail_trans is None and not plan_file.is_file() and not idea_text:
             _die(64, "--idea or --idea-file is required when starting a new feature with no plan.md")
-        return _spawn_background("run", args, repo, feature, args.config, idea_text=idea_text, reset_usage=(existing_cur is None and tail_trans is None))
+        return _spawn_background(
+            "run", args, repo, feature, args.config, idea_text=idea_text,
+            reset_usage=(existing_cur is None and tail_trans is None),
+            preserve_history=preserve_history,
+        )
 
     state_dir = Path(args._state_dir) if args._state_dir else _run_dir_for(repo, feature)
     state_dir.mkdir(parents=True, exist_ok=True)
+    started_flag = [False]
     try:
-        rc = _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir)
+        rc = _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, started_flag=started_flag)
         _update_run_state(state_dir, exit_code=rc)
         return rc
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 4
-        if code not in (0, 2, 3) and code < 128:
+        if code not in (0, 2, 3) and code < 128 and (started_flag[0] or bool(args._state_dir)):
             _update_run_state(state_dir, status="error", reason=_LAST_DIE_MSG, exit_code=code)
         raise
     except Exception as exc:
-        _update_run_state(state_dir, status="error", reason=str(exc), exit_code=4)
+        if started_flag[0] or bool(args._state_dir):
+            _update_run_state(state_dir, status="error", reason=str(exc), exit_code=4)
         raise
 
 
@@ -2745,6 +2872,10 @@ def cmd_resume(args, cfg):
         if answer_text and tail_trans != "plan→human · blocked":
             _die(4, f"--answer only applies when tail is 'plan→human · blocked' (found '{tail_trans}')")
         _check_resume_blocked(repo, feature, cur, tail_trans, answer_text, state_dir=_run_dir_for(repo, feature))
+        _check_historical_model_separation(
+            rev_cfg["model_id"], _read_run_state(_run_dir_for(repo, feature)), feature,
+            contributors=(("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")), ("impl", impl_cfg["model_id"])),
+        )
         return _spawn_background("resume", args, repo, feature, args.config, answer_text=answer_text)
 
     state_dir = Path(args._state_dir) if args._state_dir else _run_dir_for(repo, feature)
@@ -2765,6 +2896,10 @@ def cmd_resume(args, cfg):
         if answer_text and tail_trans != "plan→human · blocked":
             _die(4, f"--answer only applies when tail is 'plan→human · blocked' (found '{tail_trans}')")
         _check_resume_blocked(repo, feature, cur, tail_trans, answer_text, state_dir=state_dir)
+        _check_historical_model_separation(
+            rev_cfg["model_id"], _read_run_state(state_dir), feature,
+            contributors=(("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")), ("impl", impl_cfg["model_id"])),
+        )
 
         if answer_text:
             ans_path = repo / ".pipeline" / feature / "human-answers.md"
@@ -2784,7 +2919,7 @@ def cmd_resume(args, cfg):
             _approve_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, args.push)
 
     try:
-        rc = _run_full_pipeline(args, cfg, repo, feature, "", state_dir)
+        rc = _run_full_pipeline(args, cfg, repo, feature, "", state_dir, enforce_history=True)
         _update_run_state(state_dir, exit_code=rc)
         return rc
     except SystemExit as exc:
@@ -2819,18 +2954,17 @@ def cmd_status(args):
     state = {}
     if state_path.is_file():
         try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            state = loaded if isinstance(loaded, dict) else {}
         except Exception:
             state = {}
 
-    pid = None
-    if pid_path.is_file():
+    pid = state["pid"] if isinstance(state.get("pid"), int) and not isinstance(state.get("pid"), bool) else None
+    if pid is None and pid_path.is_file():
         try:
             pid = int(pid_path.read_text(encoding="utf-8").strip())
         except Exception:
             pid = None
-    elif isinstance(state.get("pid"), int):
-        pid = state["pid"]
     alive = _pid_is_alive(pid)
 
     cur_path = repo / ".pipeline" / "current.json"
@@ -2854,6 +2988,30 @@ def cmd_status(args):
     if usage_summary is None and invocations:
         usage_summary = _aggregate_usage_summary(invocations)
 
+    now_epoch = time.time()
+    step_started_epoch = None
+    step_started_at = state.get("step_started_at")
+    if isinstance(step_started_at, str) and step_started_at.strip():
+        try:
+            parsed = datetime.datetime.fromisoformat(
+                step_started_at.strip()[:-1] + "+00:00"
+                if step_started_at.strip().endswith("Z")
+                else step_started_at.strip()
+            )
+            if parsed.tzinfo is not None:
+                step_started_epoch = parsed.timestamp()
+        except (ValueError, OverflowError, OSError):
+            step_started_epoch = None
+    step_elapsed_s = None
+    if alive and status_val in ("starting", "running") and step_started_epoch is not None:
+        step_elapsed_s = int(max(0.0, now_epoch - step_started_epoch))
+    log_idle_s = None
+    if alive and status_val in ("starting", "running"):
+        try:
+            log_idle_s = int(max(0.0, now_epoch - log_path.stat().st_mtime))
+        except OSError:
+            log_idle_s = None
+
     out_obj = {
         "feature": feature,
         "repo": str(repo),
@@ -2872,18 +3030,25 @@ def cmd_status(args):
         "reason": state.get("reason", ""),
         "next_action": state.get("next_action", ""),
         "log_path": str(log_path) if log_path.is_file() else "",
+        "step_elapsed_s": step_elapsed_s,
+        "log_idle_s": log_idle_s,
         "usage_summary": usage_summary,
         "invocations": invocations,
     }
     if args.json:
         print(json.dumps(out_obj, indent=2, ensure_ascii=False))
     else:
-        print(
+        status_line = (
             f"STATUS feature={feature} status={out_obj['status']} alive={alive} pid={pid or '-'} "
             f"phase={out_obj['phase'] or '-'} step={out_obj['step'] or '-'} "
             f"plan_rejects={out_obj['plan_rejects']} review_rejects={out_obj['review_rejects']} "
             f"exit={out_obj['exit_code'] if out_obj['exit_code'] is not None else '-'}"
         )
+        if alive and step_elapsed_s is not None:
+            status_line += f" elapsed={step_elapsed_s}s"
+        if alive and log_idle_s is not None:
+            status_line += f" idle={log_idle_s}s"
+        print(status_line)
         usage_line = _format_usage_line(usage_summary)
         if usage_line:
             print(usage_line)
