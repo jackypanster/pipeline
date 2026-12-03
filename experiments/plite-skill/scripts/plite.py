@@ -17,6 +17,7 @@ import datetime as dt
 import fcntl
 import fnmatch
 import json
+import math
 import os
 import pathlib
 import re
@@ -97,6 +98,10 @@ class PliteError(Exception):
     """Expected fail-closed operational or validation error."""
 
 
+class ProcessTerminationError(PliteError):
+    """Raised when a timed-out subprocess cannot be confirmed dead (quarantine run)."""
+
+
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -108,11 +113,11 @@ def slugify(text: str, max_len: int = 32) -> str:
 
 def atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload = _sanitize_utf8(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=True, ensure_ascii=False)
-            fh.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
@@ -126,8 +131,8 @@ def atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
 
 def append_jsonl(path: pathlib.Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-    with open(path, "a", encoding="utf-8") as fh:
+    line = _sanitize_utf8(json.dumps(record, sort_keys=True, ensure_ascii=False, allow_nan=False)) + "\n"
+    with open(path, "a", encoding="utf-8", errors="replace") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             fh.write(line)
@@ -161,36 +166,45 @@ def run_proc(
     timeout_sec: int = 600,
     shell: bool = False,
     env: dict[str, str] | None = None,
+    errors: str = "replace",
 ) -> tuple[int, str, str, bool]:
-    """Run subprocess in its own process group; kill whole group on timeout."""
+    """Run subprocess in its own process group; kill whole group on timeout.
+
+    Uses binary pipes + explicit UTF-8 decoding (default errors="replace"; git calls
+    pass errors="surrogateescape" for byte-preserving paths/diffs) so invalid bytes
+    never raise UnicodeDecodeError and bare CR is never silently translated to LF.
+    """
+    stdin_bytes = stdin_text.encode("utf-8", errors="replace") if stdin_text is not None else None
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
-        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         shell=shell,
         env=env,
         start_new_session=True,
     )
     timed_out = False
     try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
+        stdout_b, stderr_b = proc.communicate(input=stdin_bytes, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
         _terminate_process_group(proc)
-        stdout, stderr = _drain_after_terminate(proc)
+        stdout_b, stderr_b = _drain_after_terminate(proc)
     except BaseException:
         _terminate_process_group(proc)
         _drain_after_terminate(proc)
         raise
+    stdout = (stdout_b or b"").decode("utf-8", errors=errors)
+    stderr = (stderr_b or b"").decode("utf-8", errors=errors)
     return proc.returncode if proc.returncode is not None else -1, stdout, stderr, timed_out
 
 
-def _drain_after_terminate(proc: subprocess.Popen[str]) -> tuple[str, str]:
+def _drain_after_terminate(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
     try:
-        return proc.communicate(timeout=2)
+        out_b, err_b = proc.communicate(timeout=2)
+        return out_b or b"", err_b or b""
     except subprocess.TimeoutExpired:
         for stream in (proc.stdout, proc.stderr, proc.stdin):
             if stream is not None:
@@ -198,42 +212,83 @@ def _drain_after_terminate(proc: subprocess.Popen[str]) -> tuple[str, str]:
                     stream.close()
                 except OSError:
                     pass
-        return "", ""
+        return b"", b""
 
 
-def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
-        return
+        if proc.poll() is not None:
+            return
+    except PermissionError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
+        leader_done = proc.poll() is not None
         try:
-            proc.poll()
             os.killpg(pgid, 0)
         except ProcessLookupError:
-            return
+            if leader_done:
+                return
+        except PermissionError:
+            if not leader_done:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
         time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
+    except (ProcessLookupError, PermissionError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=2)
     except Exception:
         pass
+    if proc.poll() is None:
+        raise ProcessTerminationError(
+            f"failed to terminate timed-out subprocess pid={proc.pid}; process may still be alive"
+        )
+    # Also confirm the entire process group is gone (leader may have exited while a descendant survives).
+    kill_deadline = time.monotonic() + 0.5
+    group_gone = False
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            group_gone = True
+            break
+        except PermissionError:
+            pass
+        if time.monotonic() >= kill_deadline:
+            break
+        time.sleep(0.05)
+    if not group_gone:
+        raise ProcessTerminationError(
+            f"failed to confirm termination of process group pgid={pgid}; descendant may still be alive"
+        )
 
 
 def git(repo_or_wt: pathlib.Path, *args: str) -> str:
-    rc, out, err, timed_out = run_proc(["git", *args], cwd=repo_or_wt, timeout_sec=60)
+    rc, out, err, timed_out = run_proc(["git", *args], cwd=repo_or_wt, timeout_sec=60, errors="surrogateescape")
     if timed_out or rc != 0:
         raise PliteError(f"git {' '.join(args)} failed (rc={rc}): {err.strip() or out.strip()}")
     return out.strip()
 
 
 def git_raw(repo_or_wt: pathlib.Path, *args: str) -> str:
-    rc, out, err, timed_out = run_proc(["git", *args], cwd=repo_or_wt, timeout_sec=60)
+    rc, out, err, timed_out = run_proc(["git", *args], cwd=repo_or_wt, timeout_sec=60, errors="surrogateescape")
     if timed_out or rc != 0:
         raise PliteError(f"git {' '.join(args)} failed (rc={rc}): {err.strip() or out.strip()}")
     return out
@@ -488,20 +543,20 @@ def parse_verdict(raw_output: str, expected_sha: str) -> dict[str, Any]:
         raise PliteError(f"ambiguous reviewer output: expected exactly 1 plite-verdict block, found {len(matches)}")
 
     try:
-        obj = json.loads(matches[0])
-    except json.JSONDecodeError as exc:
+        obj = json.loads(matches[0], parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise PliteError(f"malformed plite-verdict JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise PliteError("plite-verdict JSON must be an object")
 
     verdict = obj.get("verdict")
     if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
-        raise PliteError(f"invalid verdict '{verdict}'; expected one of {VALID_VERDICTS}")
+        raise PliteError(f"invalid verdict '{_sanitize_utf8(str(verdict))}'; expected one of {VALID_VERDICTS}")
 
     reviewed_sha = obj.get("reviewed_sha")
     if not isinstance(reviewed_sha, str) or reviewed_sha.strip() != expected_sha:
         raise PliteError(
-            f"verdict reviewed_sha mismatch: got '{reviewed_sha}', expected exact '{expected_sha}'"
+            f"verdict reviewed_sha mismatch: got '{_sanitize_utf8(str(reviewed_sha))}', expected exact '{expected_sha}'"
         )
 
     findings = obj.get("findings")
@@ -518,9 +573,11 @@ def parse_verdict(raw_output: str, expected_sha: str) -> dict[str, Any]:
         summary = item.get("summary")
         file_ref = item.get("file")
         if not isinstance(tag, str) or tag not in VALID_TAGS:
-            raise PliteError(f"finding[{idx}] invalid tag '{tag}'; allowed: {VALID_TAGS}")
+            raise PliteError(f"finding[{idx}] invalid tag '{_sanitize_utf8(str(tag))}'; allowed: {VALID_TAGS}")
         if not isinstance(severity, str) or severity not in VALID_SEVERITIES:
-            raise PliteError(f"finding[{idx}] invalid severity '{severity}'; allowed: {VALID_SEVERITIES}")
+            raise PliteError(
+                f"finding[{idx}] invalid severity '{_sanitize_utf8(str(severity))}'; allowed: {VALID_SEVERITIES}"
+            )
         if not isinstance(file_ref, str) or not file_ref.strip():
             raise PliteError(f"finding[{idx}] missing non-empty string 'file'")
         if not isinstance(summary, str) or not summary.strip():
@@ -531,8 +588,8 @@ def parse_verdict(raw_output: str, expected_sha: str) -> dict[str, Any]:
             {
                 "tag": tag,
                 "severity": severity,
-                "file": file_ref.strip(),
-                "summary": summary.strip(),
+                "file": _sanitize_utf8(file_ref.strip()),
+                "summary": _sanitize_utf8(summary.strip()),
             }
         )
 
@@ -548,6 +605,544 @@ def parse_verdict(raw_output: str, expected_sha: str) -> dict[str, Any]:
     }
 
 
+USAGE_INT_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
+# Sane upper bounds preventing digit-limit JSON errors or float overflow in aggregation/medians.
+MAX_USAGE_TOKENS = 10**15
+MAX_USAGE_COST_USD = 1e12
+JSON_WS = " \t\r\n"
+CODEX_KNOWN_EVENT_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "error",
+    }
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def empty_usage() -> dict[str, Any]:
+    return {
+        "input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "cost_usd": None,
+        "source": None,
+    }
+
+
+def _as_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > MAX_USAGE_TOKENS:
+        return None
+    return val
+
+
+def _as_nonneg_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        fval = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(fval) or fval < 0 or fval > MAX_USAGE_COST_USD:
+        return None
+    return fval
+
+
+def _safe_json_loads(text: str) -> tuple[bool, Any]:
+    try:
+        return True, json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return False, None
+
+
+def _sanitize_utf8(text: str) -> str:
+    """Replace lone surrogates so UTF-8 log/JSON serialization never raises UnicodeEncodeError."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _try_read_raw_text(path: pathlib.Path) -> tuple[str | None, bool]:
+    """Read file bytes without universal-newline translation; returns (decoded_text, had_valid_utf8)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, False
+    try:
+        return raw.decode("utf-8"), True
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace"), False
+
+
+def _safe_write_text(path: pathlib.Path, text: str) -> None:
+    """Atomically write valid UTF-8 text (handles replacing write-protected 0o444 files in writable dir)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = _sanitize_utf8(text)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write(clean)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def has_observed_usage(usage: dict[str, Any] | None) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    for field in USAGE_INT_FIELDS:
+        if _as_nonneg_int(usage.get(field)) is not None:
+            return True
+    return _as_nonneg_float(usage.get("cost_usd")) is not None
+
+
+def make_usage(
+    *,
+    input_tokens: int | None = None,
+    cached_input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    total_tokens: int | None = None,
+    cost_usd: float | None = None,
+    source: str | None = None,
+) -> dict[str, Any] | None:
+    rec = {
+        "input_tokens": _as_nonneg_int(input_tokens),
+        "cached_input_tokens": _as_nonneg_int(cached_input_tokens),
+        "output_tokens": _as_nonneg_int(output_tokens),
+        "reasoning_tokens": _as_nonneg_int(reasoning_tokens),
+        "total_tokens": _as_nonneg_int(total_tokens),
+        "cost_usd": _as_nonneg_float(cost_usd),
+        "source": source.strip() if isinstance(source, str) and source.strip() else None,
+    }
+    if not has_observed_usage(rec):
+        return None
+    return rec
+
+
+def aggregate_usage(usages: list[dict[str, Any] | None]) -> dict[str, Any]:
+    """Sum observed usage fields across invocations; unavailable fields stay None."""
+    agg = empty_usage()
+    int_sums: dict[str, int] = {}
+    cost_sum: float | None = None
+    sources: set[str] = set()
+    missing_input_with_cached = False
+    missing_output_with_reasoning = False
+
+    for u in usages:
+        if not isinstance(u, dict) or not has_observed_usage(u):
+            continue
+        inp_v = _as_nonneg_int(u.get("input_tokens"))
+        cached_v = _as_nonneg_int(u.get("cached_input_tokens"))
+        out_v = _as_nonneg_int(u.get("output_tokens"))
+        reason_v = _as_nonneg_int(u.get("reasoning_tokens"))
+        if cached_v is not None and inp_v is None:
+            missing_input_with_cached = True
+        if reason_v is not None and out_v is None:
+            missing_output_with_reasoning = True
+        for field in USAGE_INT_FIELDS:
+            val = _as_nonneg_int(u.get(field))
+            if val is not None:
+                int_sums[field] = int_sums.get(field, 0) + val
+        cval = _as_nonneg_float(u.get("cost_usd"))
+        if cval is not None:
+            cost_sum = (cost_sum or 0.0) + cval
+        src = u.get("source")
+        if isinstance(src, str) and src.strip():
+            sources.add(src.strip())
+
+    for field, total_val in int_sums.items():
+        if total_val <= MAX_USAGE_TOKENS:
+            agg[field] = total_val
+    if missing_input_with_cached or (
+        agg["input_tokens"] is not None
+        and agg["cached_input_tokens"] is not None
+        and agg["cached_input_tokens"] > agg["input_tokens"]
+    ):
+        agg["input_tokens"] = None
+    if missing_output_with_reasoning or (
+        agg["output_tokens"] is not None
+        and agg["reasoning_tokens"] is not None
+        and agg["reasoning_tokens"] > agg["output_tokens"]
+    ):
+        agg["output_tokens"] = None
+    if cost_sum is not None and math.isfinite(cost_sum) and cost_sum <= MAX_USAGE_COST_USD:
+        agg["cost_usd"] = round(cost_sum, 8)
+    if len(sources) == 1:
+        agg["source"] = next(iter(sources))
+    elif len(sources) > 1:
+        agg["source"] = "+".join(sorted(sources))
+    return agg
+
+
+def _launched_invocations(manifest_or_rec: dict[str, Any]) -> int:
+    w = _as_nonneg_int(manifest_or_rec.get("worker_invocations")) or 0
+    r = _as_nonneg_int(manifest_or_rec.get("reviewer_invocations")) or 0
+    return w + r
+
+
+def compute_usage_summary(
+    invocation_history: list[dict[str, Any]] | None,
+    *,
+    expected_invocations: int | None = None,
+) -> dict[str, Any]:
+    entries = [item for item in (invocation_history or []) if isinstance(item, dict)]
+    all_u: list[dict[str, Any] | None] = []
+    worker_u: list[dict[str, Any] | None] = []
+    reviewer_u: list[dict[str, Any] | None] = []
+    inv_with_usage = 0
+    inv_with_tokens = 0
+    inv_with_cost = 0
+    for item in entries:
+        u = item.get("usage")
+        all_u.append(u)
+        if has_observed_usage(u):
+            inv_with_usage += 1
+            if isinstance(u, dict) and _as_nonneg_int(u.get("total_tokens")) is not None:
+                inv_with_tokens += 1
+            if isinstance(u, dict) and _as_nonneg_float(u.get("cost_usd")) is not None:
+                inv_with_cost += 1
+        role = item.get("role")
+        if role == "worker":
+            worker_u.append(u)
+        elif role == "reviewer":
+            reviewer_u.append(u)
+    inv_total = max(len(entries), _as_nonneg_int(expected_invocations) or 0)
+    return {
+        "total": aggregate_usage(all_u),
+        "worker": aggregate_usage(worker_u),
+        "reviewer": aggregate_usage(reviewer_u),
+        "coverage": {
+            "invocations_total": inv_total,
+            "invocations_with_usage": inv_with_usage,
+            "invocations_with_tokens": inv_with_tokens,
+            "invocations_with_cost": inv_with_cost,
+        },
+    }
+
+
+def _is_valid_codex_event(ev: dict[str, Any]) -> bool:
+    ev_type = ev.get("type")
+    if not isinstance(ev_type, str) or ev_type not in CODEX_KNOWN_EVENT_TYPES:
+        return False
+    if ev_type == "thread.started":
+        return "thread_id" not in ev or isinstance(ev.get("thread_id"), str)
+    if ev_type in ("item.started", "item.updated", "item.completed"):
+        item = ev.get("item")
+        if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+            return False
+        if item.get("type") == "agent_message":
+            if ev_type == "item.completed":
+                if not isinstance(item.get("text"), str):
+                    return False
+            elif "text" in item and not isinstance(item.get("text"), str):
+                return False
+        return True
+    if ev_type == "turn.completed":
+        u = ev.get("usage")
+        return u is None or isinstance(u, dict)
+    if ev_type == "turn.failed":
+        err = ev.get("error")
+        return err is None or isinstance(err, (dict, str))
+    if ev_type == "error":
+        return "message" not in ev or isinstance(ev.get("message"), str)
+    return True
+
+
+def _is_codex_jsonl_stream(events: list[dict[str, Any]]) -> bool:
+    return bool(events) and all(_is_valid_codex_event(ev) for ev in events)
+
+
+def parse_codex_jsonl_output(
+    stdout: str, *, out_file: pathlib.Path | None = None, rc: int = 0
+) -> tuple[str, dict[str, Any] | None]:
+    """Parse strict `codex exec --json` JSONL events for usage while keeping clean final text."""
+    events: list[dict[str, Any]] = []
+    stream_valid = True
+    for raw_line in stdout.split("\n"):
+        line = (raw_line[:-1] if raw_line.endswith("\r") else raw_line).strip(JSON_WS)
+        if not line:
+            continue
+        if not line.startswith("{"):
+            stream_valid = False
+            break
+        ok, event = _safe_json_loads(line)
+        if not ok or not isinstance(event, dict):
+            stream_valid = False
+            break
+        events.append(event)
+
+    last_turn_usage: dict[str, Any] | None = None
+    last_agent_message: str | None = None
+    turn_failed_message: str | None = None
+    generic_error_message: str | None = None
+
+    if stream_valid and _is_codex_jsonl_stream(events):
+        for event in events:
+            ev_type = event.get("type")
+            if ev_type == "turn.started":
+                # A new turn began after any previous turn; clear prior turn's message/failure/usage snapshots.
+                last_turn_usage = None
+                last_agent_message = None
+                turn_failed_message = None
+            elif ev_type == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message":
+                    txt = item.get("text")
+                    if isinstance(txt, str):
+                        last_agent_message = txt
+            elif ev_type == "turn.failed":
+                last_turn_usage = None
+                err_obj = event.get("error")
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str) and err_obj["message"].strip():
+                    turn_failed_message = err_obj["message"].strip()
+                elif isinstance(err_obj, str) and err_obj.strip():
+                    turn_failed_message = err_obj.strip()
+                elif isinstance(event.get("message"), str) and event["message"].strip():
+                    turn_failed_message = event["message"].strip()
+            elif ev_type == "error":
+                if isinstance(event.get("message"), str) and event["message"].strip():
+                    generic_error_message = event["message"].strip()
+                elif isinstance(event.get("error"), str) and event["error"].strip():
+                    generic_error_message = event["error"].strip()
+            elif ev_type == "turn.completed":
+                u = event.get("usage")
+                if isinstance(u, dict):
+                    inp = _as_nonneg_int(u.get("input_tokens"))
+                    cached = _as_nonneg_int(u.get("cached_input_tokens"))
+                    out = _as_nonneg_int(u.get("output_tokens"))
+                    reasoning = _as_nonneg_int(u.get("reasoning_output_tokens"))
+                    total = _as_nonneg_int(u.get("total_tokens"))
+                    if total is None and inp is not None and out is not None and (inp + out) <= MAX_USAGE_TOKENS:
+                        total = inp + out
+                    # Codex turn.completed.usage is cumulative per thread; always overwrite with the latest turn.
+                    last_turn_usage = make_usage(
+                        input_tokens=inp,
+                        cached_input_tokens=cached,
+                        output_tokens=out,
+                        reasoning_tokens=reasoning,
+                        total_tokens=total,
+                        cost_usd=None,
+                        source="codex_json",
+                    )
+                else:
+                    last_turn_usage = None
+
+    last_error_message = turn_failed_message or generic_error_message
+    file_text: str | None = None
+    if out_file is not None and out_file.is_file():
+        file_text, _ = _try_read_raw_text(out_file)
+
+    if rc != 0 and last_error_message is not None:
+        final_out = last_error_message
+    elif file_text is not None and file_text.strip():
+        final_out = file_text
+    elif last_agent_message is not None and last_agent_message.strip():
+        final_out = last_agent_message
+    elif last_error_message is not None:
+        final_out = last_error_message
+    elif stdout.strip():
+        final_out = stdout
+    elif file_text is not None:
+        final_out = file_text
+    elif last_agent_message is not None:
+        final_out = last_agent_message
+    else:
+        final_out = stdout
+    return _sanitize_utf8(final_out), last_turn_usage
+
+
+def _extract_strict_json_payload(stdout: str, matcher: Any) -> dict[str, Any] | None:
+    """Require the entire stdout (trimming RFC 8259 whitespace only) to parse as strict JSON."""
+    stripped = stdout.strip(JSON_WS)
+    if not stripped:
+        return None
+    ok, parsed = _safe_json_loads(stripped)
+    if not ok:
+        return None
+    return matcher(parsed)
+
+
+def _is_claude_result_dict(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and obj.get("type") == "result"
+        and any(k in obj for k in ("result", "usage", "total_cost_usd", "modelUsage"))
+    )
+
+
+def _match_claude_result(parsed: Any) -> dict[str, Any] | None:
+    if _is_claude_result_dict(parsed):
+        return parsed
+    # Claude verbose mode (`--output-format json`) emits a JSON array of typed events ending with `result`.
+    if (
+        isinstance(parsed, list)
+        and parsed
+        and all(isinstance(el, dict) and isinstance(el.get("type"), str) for el in parsed)
+        and _is_claude_result_dict(parsed[-1])
+    ):
+        return parsed[-1]
+    return None
+
+
+def parse_claude_json_output(stdout: str) -> tuple[str, dict[str, Any] | None]:
+    """Parse `claude -p --output-format json` envelope (dict or verbose event array); fall back to raw text + None."""
+    obj = _extract_strict_json_payload(stdout, _match_claude_result)
+    if obj is None:
+        return _sanitize_utf8(stdout), None
+
+    result_text = obj.get("result")
+    if isinstance(result_text, str) and (result_text or not obj.get("is_error")):
+        final_out = result_text
+    else:
+        final_out = stdout
+
+    u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    mu_raw = obj.get("modelUsage")
+    mu_dict_entries = [v for v in mu_raw.values() if isinstance(v, dict)] if isinstance(mu_raw, dict) else []
+    mu_has_invalid_entry = isinstance(mu_raw, dict) and bool(mu_raw) and len(mu_dict_entries) != len(mu_raw)
+    mu_entries = mu_dict_entries if (mu_dict_entries and not mu_has_invalid_entry) else []
+
+    def _sum_mu_int(key: str) -> int | None:
+        if not mu_entries:
+            return None
+        vals = [_as_nonneg_int(m.get(key)) for m in mu_entries]
+        if all(v is not None for v in vals):
+            s = sum(v for v in vals if v is not None)
+            return s if s <= MAX_USAGE_TOKENS else None
+        return None
+
+    def _sum_mu_float(key: str) -> float | None:
+        if not mu_entries:
+            return None
+        vals = [_as_nonneg_float(m.get(key)) for m in mu_entries]
+        if all(v is not None for v in vals):
+            s = sum(v for v in vals if v is not None)
+            if math.isfinite(s) and s <= MAX_USAGE_COST_USD:
+                return round(s, 8)
+        return None
+
+    # Reconcile base input and cache components across top-level usage and modelUsage before computing total input.
+    u_base_in = _as_nonneg_int(u.get("input_tokens"))
+    mu_base_in = _sum_mu_int("inputTokens")
+    base_in = u_base_in if u_base_in is not None else mu_base_in
+
+    u_has_cc = "cache_creation_input_tokens" in u
+    mu_any_cc = any("cacheCreationInputTokens" in m for m in mu_dict_entries)
+    u_cc = _as_nonneg_int(u.get("cache_creation_input_tokens"))
+    mu_cc = _sum_mu_int("cacheCreationInputTokens")
+    cc = u_cc if u_cc is not None else mu_cc
+    cc_unknown = (u_has_cc or mu_any_cc or mu_has_invalid_entry) and cc is None
+
+    u_has_cr = "cache_read_input_tokens" in u
+    mu_any_cr = any("cacheReadInputTokens" in m for m in mu_dict_entries)
+    u_cr = _as_nonneg_int(u.get("cache_read_input_tokens"))
+    mu_cr = _sum_mu_int("cacheReadInputTokens")
+    cache_read = u_cr if u_cr is not None else mu_cr
+    cr_unknown = (u_has_cr or mu_any_cr or mu_has_invalid_entry) and cache_read is None
+
+    if base_in is not None and not cc_unknown and not cr_unknown:
+        inp_candidate = base_in + (cc or 0) + (cache_read or 0)
+        inp: int | None = inp_candidate if inp_candidate <= MAX_USAGE_TOKENS else None
+    else:
+        inp = None
+
+    if inp is not None and cache_read is not None and cache_read > inp:
+        inp = None
+
+    out = _as_nonneg_int(u.get("output_tokens"))
+    if out is None:
+        out = _sum_mu_int("outputTokens")
+
+    details = u.get("output_tokens_details")
+    reasoning = _as_nonneg_int(details.get("thinking_tokens")) if isinstance(details, dict) else None
+    if reasoning is None:
+        reasoning = _sum_mu_int("thinkingTokens")
+
+    cost = _as_nonneg_float(obj.get("total_cost_usd"))
+    if cost is None:
+        cost = _sum_mu_float("costUSD")
+
+    total = (inp + out) if (inp is not None and out is not None and (inp + out) <= MAX_USAGE_TOKENS) else None
+
+    usage = make_usage(
+        input_tokens=inp,
+        cached_input_tokens=cache_read,
+        output_tokens=out,
+        reasoning_tokens=reasoning,
+        total_tokens=total,
+        cost_usd=cost,
+        source="claude_json",
+    )
+    return _sanitize_utf8(final_out), usage
+
+
+def _match_agy_result(parsed: Any) -> dict[str, Any] | None:
+    if isinstance(parsed, dict) and (
+        ("response" in parsed and any(k in parsed for k in ("usage", "status", "conversation_id")))
+        or ("conversation_id" in parsed and "usage" in parsed)
+    ):
+        return parsed
+    return None
+
+
+def parse_agy_json_output(stdout: str) -> tuple[str, dict[str, Any] | None]:
+    """Parse `agy --output-format json` envelope; fall back to raw text + None."""
+    obj = _extract_strict_json_payload(stdout, _match_agy_result)
+    if obj is None:
+        return _sanitize_utf8(stdout), None
+
+    resp = obj.get("response")
+    if isinstance(resp, str):
+        if resp == "" and obj.get("status") == "ERROR" and isinstance(obj.get("error"), str) and obj["error"]:
+            final_out = obj["error"]
+        else:
+            final_out = resp
+    else:
+        final_out = stdout
+
+    u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    inp = _as_nonneg_int(u.get("input_tokens"))
+    cached = _as_nonneg_int(u.get("cache_read_tokens"))
+    out = _as_nonneg_int(u.get("output_tokens"))
+    reasoning = _as_nonneg_int(u.get("thinking_tokens"))
+    total = _as_nonneg_int(u.get("total_tokens"))
+    if total is None and inp is not None and out is not None and (inp + out) <= MAX_USAGE_TOKENS:
+        total = inp + out
+    cost = _as_nonneg_float(obj.get("cost_usd"))
+    if cost is None:
+        cost = _as_nonneg_float(u.get("cost_usd"))
+
+    usage = make_usage(
+        input_tokens=inp,
+        cached_input_tokens=cached,
+        output_tokens=out,
+        reasoning_tokens=reasoning,
+        total_tokens=total,
+        cost_usd=cost,
+        source="agy_json",
+    )
+    return _sanitize_utf8(final_out), usage
+
+
 def invoke_agent_cli(
     identity: AgentIdentity,
     *,
@@ -556,47 +1151,80 @@ def invoke_agent_cli(
     prompt: str,
     timeout_sec: int,
     out_file: pathlib.Path,
-) -> tuple[int, str, str, bool]:
-    """Invoke a local agent CLI non-interactively, passing prompt on stdin."""
+) -> tuple[int, str, str, bool, dict[str, Any] | None]:
+    """Invoke a local agent CLI non-interactively and extract clean output + usage."""
     exe = shutil.which(identity.cli)
     if not exe:
         raise PliteError(f"CLI '{identity.cli}' not found on PATH")
 
     if identity.cli == "codex":
         sandbox = "workspace-write" if role == "worker" else "read-only"
-        cmd = [exe, "exec", "-C", str(worktree), "-s", sandbox, "-o", str(out_file)]
+        cmd = [exe, "exec", "-C", str(worktree), "-s", sandbox, "--json", "-o", str(out_file)]
         if identity.model:
             cmd.extend(["-m", identity.model])
         cmd.append("-")
         rc, stdout, stderr, timed_out = run_proc(
             cmd, cwd=worktree, stdin_text=prompt, timeout_sec=timeout_sec
         )
-        final_out = out_file.read_text(encoding="utf-8") if out_file.is_file() else stdout
-        return rc, final_out, stderr, timed_out
+        try:
+            final_out, usage = parse_codex_jsonl_output(stdout, out_file=out_file, rc=rc)
+        except Exception:
+            fb_text, _ = _try_read_raw_text(out_file) if out_file.is_file() else (None, False)
+            final_out, usage = _sanitize_utf8(fb_text if fb_text is not None else stdout), None
+        try:
+            existing_text, valid_utf8 = _try_read_raw_text(out_file) if out_file.is_file() else (None, False)
+            if existing_text is None or not valid_utf8 or existing_text != final_out:
+                _safe_write_text(out_file, final_out)
+        except OSError:
+            pass
+        return rc, final_out, _sanitize_utf8(stderr), timed_out, usage
 
     if identity.cli == "claude":
         perm_mode = "auto" if role == "worker" else "plan"
-        cmd = [exe, "-p", "--permission-mode", perm_mode]
+        cmd = [exe, "-p", "--permission-mode", perm_mode, "--output-format", "json"]
         if identity.model:
             cmd.extend(["--model", identity.model])
         rc, stdout, stderr, timed_out = run_proc(
             cmd, cwd=worktree, stdin_text=prompt, timeout_sec=timeout_sec
         )
-        out_file.write_text(stdout, encoding="utf-8")
-        return rc, stdout, stderr, timed_out
+        try:
+            final_out, usage = parse_claude_json_output(stdout)
+        except Exception:
+            final_out, usage = _sanitize_utf8(stdout), None
+        try:
+            _safe_write_text(out_file, final_out)
+        except OSError:
+            pass
+        return rc, final_out, _sanitize_utf8(stderr), timed_out, usage
 
     if identity.cli == "agy":
         mode = "auto" if role == "worker" else "plan"
-        cmd = [exe, "-p", "--mode", mode]
+        # Pass prompt on stdin (piped stdin enters print mode cleanly and avoids OS ARG_MAX/E2BIG).
+        cmd = [exe, "--mode", mode, "--output-format", "json"]
         if identity.model:
             cmd.extend(["--model", identity.model])
         rc, stdout, stderr, timed_out = run_proc(
             cmd, cwd=worktree, stdin_text=prompt, timeout_sec=timeout_sec
         )
-        out_file.write_text(stdout, encoding="utf-8")
-        return rc, stdout, stderr, timed_out
+        try:
+            final_out, usage = parse_agy_json_output(stdout)
+        except Exception:
+            final_out, usage = _sanitize_utf8(stdout), None
+        try:
+            _safe_write_text(out_file, final_out)
+        except OSError:
+            pass
+        return rc, final_out, _sanitize_utf8(stderr), timed_out, usage
 
     raise PliteError(f"no adapter for CLI '{identity.cli}'")
+
+
+def _format_failure_tail(out: str, err: str) -> str:
+    out_s = out.strip()
+    err_s = err.strip()
+    if out_s and err_s and out_s != err_s:
+        return f"{out_s[-160:]} (stderr: {err_s[-120:]})"
+    return (err_s or out_s)[-240:]
 
 
 def send_notification(title: str, message: str, *, notify_cmd: str | None, disabled: bool) -> None:
@@ -773,6 +1401,11 @@ def record_terminal_telemetry(state_dir: pathlib.Path, manifest: dict[str, Any])
             "reviewer": manifest["reviewer"],
         },
         "invocation_history": manifest.get("invocation_history", []),
+        "usage_summary": manifest.get("usage_summary")
+        or compute_usage_summary(
+            manifest.get("invocation_history", []),
+            expected_invocations=_launched_invocations(manifest),
+        ),
         "contributing_families": manifest["contributing_families"],
         "worker_invocations": manifest["worker_invocations"],
         "reviewer_invocations": manifest["reviewer_invocations"],
@@ -860,11 +1493,16 @@ def execute_loop_locked(
     sd_flag = format_state_dir_flag(state_dir)
 
     def finish(status: str, reason: str, exit_code: int, notify_title: str) -> int:
+        reason = _sanitize_utf8(reason)
         manifest["status"] = status
         manifest["outcome_reason"] = reason
         manifest["telemetry_recorded"] = False
         manifest["wall_time_sec"] = round(
             manifest.get("wall_time_sec", 0.0) + (time.monotonic() - loop_start), 2
+        )
+        manifest["usage_summary"] = compute_usage_summary(
+            manifest.get("invocation_history", []),
+            expected_invocations=_launched_invocations(manifest),
         )
         save_manifest(run_dir, manifest)
         flush_manifest_telemetry(state_dir, run_dir, manifest)
@@ -979,7 +1617,7 @@ def execute_loop_locked(
                 )
                 worker_out_file = rounds_dir / f"inv-{inv_num:02d}-worker.log"
                 t0 = time.monotonic()
-                rc, w_out, w_err, timed_out = invoke_agent_cli(
+                rc, w_out, w_err, timed_out, w_usage = invoke_agent_cli(
                     worker,
                     role="worker",
                     worktree=worktree,
@@ -1002,7 +1640,12 @@ def execute_loop_locked(
                         "duration_sec": dur,
                         "rc": rc,
                         "timed_out": timed_out,
+                        "usage": w_usage,
                     }
+                )
+                manifest["usage_summary"] = compute_usage_summary(
+                    manifest["invocation_history"],
+                    expected_invocations=_launched_invocations(manifest),
                 )
 
                 # Integrity checks run BEFORE failure/timeout handling so tampered runs never remain resumable
@@ -1023,7 +1666,7 @@ def execute_loop_locked(
                         f"plite ERROR ({manifest['slug']})",
                     )
                 if rc != 0:
-                    err_tail = (w_err.strip() or w_out.strip())[-240:]
+                    err_tail = _format_failure_tail(w_out, w_err)
                     return finish(
                         "infra_error",
                         f"worker ({worker.cli}) exited rc={rc} on invocation {inv_num}: {err_tail}",
@@ -1093,6 +1736,8 @@ def execute_loop_locked(
                         allow_protected_edit=manifest["allow_protected_edit"],
                         extra_protected_globs=manifest["extra_protected_globs"],
                     )
+                except ProcessTerminationError:
+                    raise
                 except PliteError as exc:
                     return finish("escalated", str(exc), 5, f"plite ESCALATED ({manifest['slug']})")
 
@@ -1186,7 +1831,7 @@ def execute_loop_locked(
                 diff_stat = git(worktree, "diff", "--stat", f"{manifest['base_sha']}..{candidate_sha}")
                 full_diff = git_raw(worktree, "diff", f"{manifest['base_sha']}..{candidate_sha}")
                 diff_file = rounds_dir / f"round-{round_num:02d}.diff"
-                diff_file.write_text(full_diff, encoding="utf-8")
+                diff_file.write_bytes(full_diff.encode("utf-8", errors="surrogateescape"))
 
                 packet_file = rounds_dir / f"round-{round_num:02d}-review-input.md"
                 packet_file.write_text(
@@ -1211,7 +1856,7 @@ def execute_loop_locked(
                 rev_prompt = build_reviewer_prompt(packet_file, diff_file, candidate_sha)
                 rev_out_file = rounds_dir / f"round-{round_num:02d}-rev-{rev_inv:02d}.log"
                 t2 = time.monotonic()
-                r_rc, r_out, r_err, r_timed_out = invoke_agent_cli(
+                r_rc, r_out, r_err, r_timed_out, r_usage = invoke_agent_cli(
                     reviewer,
                     role="reviewer",
                     worktree=worktree,
@@ -1234,7 +1879,12 @@ def execute_loop_locked(
                         "duration_sec": dur_r,
                         "rc": r_rc,
                         "timed_out": r_timed_out,
+                        "usage": r_usage,
                     }
+                )
+                manifest["usage_summary"] = compute_usage_summary(
+                    manifest["invocation_history"],
+                    expected_invocations=_launched_invocations(manifest),
                 )
 
                 # Integrity check runs BEFORE exit/verdict handling (covers base_ref, branch, HEAD, cleanliness)
@@ -1257,7 +1907,7 @@ def execute_loop_locked(
                         f"plite REVIEW TIMEOUT ({manifest['slug']})",
                     )
                 if r_rc != 0:
-                    err_tail = (r_err.strip() or r_out.strip())[-240:]
+                    err_tail = _format_failure_tail(r_out, r_err)
                     return finish(
                         "infra_error",
                         f"reviewer ({reviewer.cli}) exited rc={r_rc} on round {round_num}: {err_tail}",
@@ -1316,6 +1966,13 @@ def execute_loop_locked(
                 manifest["phase"] = phase
                 save_manifest(run_dir, manifest)
 
+    except ProcessTerminationError as exc:
+        return finish(
+            "integrity_violation",
+            f"integrity violation (timeout-cleanup): {exc}",
+            4,
+            f"plite INTEGRITY VIOLATION ({manifest['slug']})",
+        )
     except BaseException as exc:
         # Guarantee durable failure telemetry even on unexpected exceptions or SIGINT.
         reason = f"unexpected {type(exc).__name__}: {exc}"
@@ -1400,6 +2057,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "reviewer": reviewer.to_dict(),
         "cli_versions": {},
         "invocation_history": [],
+        "usage_summary": compute_usage_summary([]),
         "contributing_families": [],
         "max_rounds": args.max_rounds,
         "max_invocations": args.max_invocations,
@@ -1437,6 +2095,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 reviewer.cli: detect_cli_version(reviewer.cli),
             }
             git(repo, "worktree", "add", "-b", branch, str(worktree_path), base_sha)
+        except ProcessTerminationError as exc:
+            manifest["status"] = "integrity_violation"
+            manifest["outcome_reason"] = f"integrity violation (init-timeout-cleanup): {exc}"
+            manifest["telemetry_recorded"] = False
+            save_manifest(run_dir, manifest)
+            flush_manifest_telemetry(state_dir, run_dir, manifest)
+            return 4
         except BaseException as exc:
             manifest["status"] = "infra_error"
             manifest["outcome_reason"] = f"initialization failed ({type(exc).__name__}): {exc}"
@@ -1506,8 +2171,16 @@ def cmd_resume(args: argparse.Namespace) -> int:
         reviewer = resolve_agent_identity(r_cli, r_model, r_fam)
         enforce_independence(worker, reviewer, manifest["contributing_families"])
 
-        manifest.setdefault("cli_versions", {})[worker.cli] = detect_cli_version(worker.cli)
-        manifest["cli_versions"][reviewer.cli] = detect_cli_version(reviewer.cli)
+        try:
+            manifest.setdefault("cli_versions", {})[worker.cli] = detect_cli_version(worker.cli)
+            manifest["cli_versions"][reviewer.cli] = detect_cli_version(reviewer.cli)
+        except ProcessTerminationError as exc:
+            manifest["status"] = "integrity_violation"
+            manifest["outcome_reason"] = f"integrity violation (resume-timeout-cleanup): {exc}"
+            manifest["telemetry_recorded"] = False
+            save_manifest(run_dir, manifest)
+            flush_manifest_telemetry(state_dir, run_dir, manifest)
+            return 4
 
         reason = args.resume_reason or "quota_swap"
         manifest.setdefault("interventions_by_reason", {})
@@ -1544,8 +2217,8 @@ def cmd_mark(args: argparse.Namespace) -> int:
         if args.regression:
             manifest["regression_status"] = args.regression
         if args.human_time is not None:
-            if args.human_time < 0:
-                raise PliteError("--human-time must be >= 0")
+            if not math.isfinite(args.human_time) or args.human_time < 0:
+                raise PliteError("--human-time must be a finite number >= 0")
             manifest["human_active_time_sec"] = args.human_time
         for reason in args.intervention or []:
             manifest.setdefault("interventions_by_reason", {})
@@ -1574,16 +2247,20 @@ def cmd_mark(args: argparse.Namespace) -> int:
 def evaluate_pilot_runs(jsonl_path: pathlib.Path) -> dict[str, Any]:
     runs: dict[str, dict[str, Any]] = {}
     malformed_lines = 0
-    if jsonl_path.is_file():
-        for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
-            if not raw_line.strip():
+    try:
+        raw_bytes = jsonl_path.read_bytes()
+    except FileNotFoundError:
+        raw_bytes = None
+    except OSError as exc:
+        raise PliteError(f"failed to read telemetry log {jsonl_path}: {exc}") from exc
+    if raw_bytes is not None:
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        for raw_line in raw_text.split("\n"):
+            line = (raw_line[:-1] if raw_line.endswith("\r") else raw_line).strip(JSON_WS)
+            if not line:
                 continue
-            try:
-                rec = json.loads(raw_line)
-            except json.JSONDecodeError:
-                malformed_lines += 1
-                continue
-            if not isinstance(rec, dict):
+            ok, rec = _safe_json_loads(line)
+            if not ok or not isinstance(rec, dict):
                 malformed_lines += 1
                 continue
             rid = rec.get("run_id")
@@ -1598,8 +2275,27 @@ def evaluate_pilot_runs(jsonl_path: pathlib.Path) -> dict[str, Any]:
                 runs[rid] = rec
 
     total = len(runs)
+    empty_usage_stats = {
+        "runs_with_usage": 0,
+        "runs_with_tokens": 0,
+        "complete_token_runs": 0,
+        "partial_token_runs": 0,
+        "total_tokens": None,
+        "median_tokens": None,
+        "runs_with_cost": 0,
+        "complete_cost_runs": 0,
+        "partial_cost_runs": 0,
+        "total_cost_usd": None,
+        "median_cost_usd": None,
+    }
     if total == 0:
-        return {"total": 0, "malformed_lines": malformed_lines, "gate": "COLLECTING", "gate_reasons": ["no runs"]}
+        return {
+            "total": 0,
+            "malformed_lines": malformed_lines,
+            "usage": empty_usage_stats,
+            "gate": "COLLECTING",
+            "gate_reasons": ["no runs"],
+        }
 
     approved = sum(1 for r in runs.values() if r.get("outcome") == "approved")
     blocked = sum(1 for r in runs.values() if r.get("outcome") == "blocked")
@@ -1611,6 +2307,13 @@ def evaluate_pilot_runs(jsonl_path: pathlib.Path) -> dict[str, Any]:
     autonomous_approved = 0
     all_interventions: list[int] = []
     runs_with_spec_gap = 0
+    runs_with_usage = 0
+    observed_total_tokens: list[int] = []
+    complete_run_tokens: list[int] = []
+    partial_token_runs = 0
+    observed_costs_usd: list[float] = []
+    complete_run_costs_usd: list[float] = []
+    partial_cost_runs = 0
     for r in runs.values():
         ibr = r.get("interventions_by_reason") or {}
         total_int = sum(int(v) for v in ibr.values())
@@ -1621,9 +2324,123 @@ def evaluate_pilot_runs(jsonl_path: pathlib.Path) -> dict[str, Any]:
         if (r.get("findings_by_tag") or {}).get("spec_gap", 0) > 0:
             runs_with_spec_gap += 1
 
+        usage_total: dict[str, Any] | None = None
+        stored_coverage: dict[str, Any] | None = None
+        hist_coverage: dict[str, Any] | None = None
+        usum = r.get("usage_summary")
+        inv_hist = r.get("invocation_history")
+        launched = _launched_invocations(r)
+        if isinstance(inv_hist, list):
+            hist_computed = compute_usage_summary(inv_hist, expected_invocations=launched)
+            hist_coverage = hist_computed["coverage"]
+        else:
+            hist_computed = None
+
+        if isinstance(usum, dict) and isinstance(usum.get("total"), dict):
+            usage_total = usum["total"]
+            if isinstance(usum.get("coverage"), dict):
+                stored_coverage = usum["coverage"]
+        elif hist_computed is not None:
+            usage_total = hist_computed["total"]
+
+        if has_observed_usage(usage_total):
+            runs_with_usage += 1
+            assert usage_total is not None
+            has_launch_counts = (
+                _as_nonneg_int(r.get("worker_invocations")) is not None
+                or _as_nonneg_int(r.get("reviewer_invocations")) is not None
+            )
+            has_history = hist_coverage is not None
+            # Reconcile stored coverage conservatively against actual invocation_history and launch counts.
+            if has_history:
+                assert hist_coverage is not None
+                st_tot = _as_nonneg_int(stored_coverage.get("invocations_total")) if stored_coverage else None
+                st_tok = _as_nonneg_int(stored_coverage.get("invocations_with_tokens")) if stored_coverage else None
+                st_cost = _as_nonneg_int(stored_coverage.get("invocations_with_cost")) if stored_coverage else None
+                inv_tot: int | None = max(hist_coverage["invocations_total"], st_tot or 0, launched)
+                inv_tok_eff: int | None = (
+                    min(hist_coverage["invocations_with_tokens"], st_tok)
+                    if st_tok is not None
+                    else hist_coverage["invocations_with_tokens"]
+                )
+                inv_cost_eff: int | None = (
+                    min(hist_coverage["invocations_with_cost"], st_cost)
+                    if st_cost is not None
+                    else hist_coverage["invocations_with_cost"]
+                )
+                verifiable_coverage = True
+            elif has_launch_counts and stored_coverage is not None:
+                st_tot = _as_nonneg_int(stored_coverage.get("invocations_total"))
+                inv_tot = max(st_tot, launched) if st_tot is not None else None
+                inv_tok_eff = _as_nonneg_int(stored_coverage.get("invocations_with_tokens"))
+                inv_cost_eff = _as_nonneg_int(stored_coverage.get("invocations_with_cost"))
+                verifiable_coverage = inv_tot is not None
+            else:
+                inv_tot = None
+                inv_tok_eff = None
+                inv_cost_eff = None
+                verifiable_coverage = False
+
+            tok = _as_nonneg_int(usage_total.get("total_tokens"))
+            if tok is not None:
+                observed_total_tokens.append(tok)
+                if verifiable_coverage and inv_tot is not None and inv_tot > 0:
+                    tokens_complete = inv_tok_eff == inv_tot
+                else:
+                    tokens_complete = False
+                if tokens_complete:
+                    complete_run_tokens.append(tok)
+                else:
+                    partial_token_runs += 1
+            cost = _as_nonneg_float(usage_total.get("cost_usd"))
+            if cost is not None:
+                observed_costs_usd.append(cost)
+                if verifiable_coverage and inv_tot is not None and inv_tot > 0:
+                    cost_complete = inv_cost_eff == inv_tot
+                else:
+                    cost_complete = False
+                if cost_complete:
+                    complete_run_costs_usd.append(cost)
+                else:
+                    partial_cost_runs += 1
+
     all_interventions.sort()
     mid = total // 2
     median_int = all_interventions[mid] if total % 2 == 1 else (all_interventions[mid - 1] + all_interventions[mid]) / 2
+
+    def _calc_median(vals: list[int] | list[float]) -> int | float | None:
+        if not vals:
+            return None
+        ordered = sorted(vals)
+        m = len(ordered) // 2
+        if len(ordered) % 2 == 1:
+            return ordered[m]
+        a, b = ordered[m - 1], ordered[m]
+        if isinstance(a, int) and isinstance(b, int):
+            total_pair = a + b
+            return total_pair // 2 if total_pair % 2 == 0 else total_pair / 2
+        return (a / 2.0) + (b / 2.0)
+
+    median_tokens = _calc_median(complete_run_tokens)
+    median_cost_raw = _calc_median(complete_run_costs_usd)
+    total_cost_sum = sum(observed_costs_usd) if observed_costs_usd else None
+    if total_cost_sum is not None and not math.isfinite(total_cost_sum):
+        total_cost_sum = None
+    usage_stats = {
+        "runs_with_usage": runs_with_usage,
+        "runs_with_tokens": len(observed_total_tokens),
+        "complete_token_runs": len(complete_run_tokens),
+        "partial_token_runs": partial_token_runs,
+        "total_tokens": sum(observed_total_tokens) if observed_total_tokens else None,
+        "median_tokens": median_tokens,
+        "runs_with_cost": len(observed_costs_usd),
+        "complete_cost_runs": len(complete_run_costs_usd),
+        "partial_cost_runs": partial_cost_runs,
+        "total_cost_usd": round(total_cost_sum, 8) if total_cost_sum is not None else None,
+        "median_cost_usd": round(float(median_cost_raw), 8)
+        if (median_cost_raw is not None and math.isfinite(float(median_cost_raw)))
+        else None,
+    }
 
     approved_runs = [r for r in runs.values() if r.get("outcome") == "approved"]
     observed_approved = sum(
@@ -1676,9 +2493,16 @@ def evaluate_pilot_runs(jsonl_path: pathlib.Path) -> dict[str, Any]:
         "median_interventions": median_int,
         "observed_approved": observed_approved,
         "confirmed_reg": confirmed_reg,
+        "usage": usage_stats,
         "gate": gate,
         "gate_reasons": gate_reasons,
     }
+
+
+def _format_number(val: int | float) -> str:
+    if isinstance(val, int) or float(val).is_integer():
+        return f"{int(val):,}"
+    return f"{val:,.1f}"
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -1703,6 +2527,40 @@ def cmd_summary(args: argparse.Namespace) -> int:
         f"  regressions: confirmed={stats['confirmed_reg']} / observed_approved={stats['observed_approved']} "
         f"(unobserved_approved={stats['approved'] - stats['observed_approved']})"
     )
+    ustats = stats.get("usage") or {}
+    obs_runs = ustats.get("runs_with_usage", 0)
+    usage_parts = [f"observed={obs_runs}/{stats['total']} runs"]
+    if ustats.get("total_tokens") is not None:
+        if ustats.get("partial_token_runs", 0) == 0 and ustats.get("median_tokens") is not None:
+            usage_parts.append(
+                f"tokens(total={ustats['total_tokens']:,}, "
+                f"median={_format_number(ustats['median_tokens'])}, n={ustats['runs_with_tokens']})"
+            )
+        else:
+            med_tok = _format_number(ustats["median_tokens"]) if ustats.get("median_tokens") is not None else "n/a"
+            usage_parts.append(
+                f"tokens(observed_total={ustats['total_tokens']:,}, complete_median={med_tok}, "
+                f"complete={ustats.get('complete_token_runs', 0)}/{ustats['runs_with_tokens']}, "
+                f"partial={ustats.get('partial_token_runs', 0)})"
+            )
+    if ustats.get("total_cost_usd") is not None:
+        if ustats.get("partial_cost_runs", 0) == 0 and ustats.get("median_cost_usd") is not None:
+            usage_parts.append(
+                f"cost_usd(total=${ustats['total_cost_usd']:.4f}, "
+                f"median=${ustats['median_cost_usd']:.4f}, n={ustats['runs_with_cost']})"
+            )
+        else:
+            med_cost = (
+                f"${ustats['median_cost_usd']:.4f}" if ustats.get("median_cost_usd") is not None else "n/a"
+            )
+            usage_parts.append(
+                f"cost_usd(observed_total=${ustats['total_cost_usd']:.4f}, complete_median={med_cost}, "
+                f"complete={ustats.get('complete_cost_runs', 0)}/{ustats['runs_with_cost']}, "
+                f"partial={ustats.get('partial_cost_runs', 0)})"
+            )
+    elif obs_runs > 0:
+        usage_parts.append("cost_usd=n/a")
+    print(f"  usage: {', '.join(usage_parts)}")
     print(f"  gate: {stats['gate']} ({'; '.join(stats['gate_reasons'])})")
     return 0
 
