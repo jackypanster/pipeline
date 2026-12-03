@@ -132,6 +132,7 @@ def _mk_fresh_repo(root, name, *, git_env=None):
 
 def _mk_config(root, name, impl_cmd, rev_cmd, *, planner_cmd=None, planner_model="frontier-a",
                impl_model="cheap-c", rev_model="frontier-b",
+               impl_escalated_cmd=None, impl_escalated_model="strong-c",
                planner_timeout=30, impl_timeout=30, rev_timeout=30):
     cfg = root / f"runners-{name}.json"
     obj = {
@@ -140,6 +141,8 @@ def _mk_config(root, name, impl_cmd, rev_cmd, *, planner_cmd=None, planner_model
     }
     if planner_cmd is not None:
         obj["planner"] = {"model_id": planner_model, "argv": planner_cmd, "timeout_s": planner_timeout}
+    if impl_escalated_cmd is not None:
+        obj["implementer_escalated"] = {"model_id": impl_escalated_model, "argv": impl_escalated_cmd, "timeout_s": impl_timeout}
     cfg.write_text(json.dumps(obj), encoding="utf-8")
     return cfg
 
@@ -923,7 +926,7 @@ sys.exit(0)
 
         example_path = Path(__file__).resolve().parents[2] / "pipe" / "runners.example.json"
         ex30 = json.loads(example_path.read_text(encoding="utf-8"))
-        ex_roles = [ex30["planner"], ex30["implementer"], ex30["reviewer"]] + list(ex30.get("_swappable_examples", {}).values())
+        ex_roles = [ex30["planner"], ex30["implementer"], ex30["implementer_escalated"], ex30["reviewer"]] + list(ex30.get("_swappable_examples", {}).values())
         ex_bound30 = all(bool(r.get("model_id")) and _bound_model_arg(r) == r.get("model_id") for r in ex_roles)
         claude_pair_distinct = (
             _bound_model_arg(ex30["_swappable_examples"]["implementer_claude"])
@@ -1414,6 +1417,7 @@ print(json.dumps({
 
         ex_planner_argv = ex30["planner"]["argv"]
         ex_impl_argv = ex30["implementer"]["argv"]
+        ex_impl_esc_argv = ex30["implementer_escalated"]["argv"]
         ex_rev_argv = ex30["reviewer"]["argv"]
         ex_claude_argvs = [v["argv"] for v in ex30.get("_swappable_examples", {}).values()]
         def _has_pair(argv, flag, val):
@@ -1426,6 +1430,7 @@ print(json.dumps({
               r41_all.returncode == 0 and r41_cl.returncode == 0
               and _has_pair(ex_planner_argv, "--output-format", "json") and _has_pair(ex_planner_argv, "-p", "{prompt}")
               and _has_pair(ex_impl_argv, "--mode", "json") and "--json" in ex_rev_argv
+              and _has_pair(ex_impl_esc_argv, "--output-format", "json") and _has_pair(ex_impl_esc_argv, "-p", "{prompt}")
               and all(_has_pair(a, "--output-format", "json") for a in ex_claude_argvs)
               and _has_pair(gen_agy_p, "--output-format", "json") and _has_pair(gen_agy_p, "-p", "{prompt}")
               and _has_pair(gen_pi_i, "--mode", "json") and "--json" in gen_codex_r
@@ -2616,6 +2621,330 @@ sys.exit(1)
               f"dirty={r64_dirty.returncode}/{r64_dirty.stderr} state_dirty={state64_after_dirty} "
               f"clean={r64_clean.returncode}/{r64_clean.stdout}/{r64_clean.stderr} inv64={inv64} "
               f"fg_live={s64_fg_live} acc_live={s64_acc_live_j}/{s64_acc_live_h!r}")
+
+        def _load_state(repo_dir):
+            p = Path(_git(repo_dir, "rev-parse", "--path-format=absolute", "--git-common-dir", env=git_env)) / "pipeline-runs" / FEATURE / "state.json"
+            return json.loads(p.read_text(encoding="utf-8"))
+
+        # 65. implementer_escalated stays idle on R1 ACCEPT and auto-activates on R2 after Step 4 REJECT
+        impl_tagged = stubs / "impl-tagged.py"
+        _write_exe(impl_tagged, """#!/usr/bin/env python3
+import pathlib, subprocess, sys
+tag, log_f = sys.argv[1], pathlib.Path(sys.argv[2])
+prev_log = log_f.read_text(encoding="utf-8").splitlines() if log_f.exists() else []
+n = len(prev_log) + 1
+log_f.write_text("\\n".join(prev_log + [tag]) + "\\n", encoding="utf-8")
+pathlib.Path("delivered.txt").write_text(f"{tag} round {n}\\n", encoding="utf-8")
+subprocess.run(["git", "add", "delivered.txt"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", f"{tag} round {n}"], check=True)
+print("## Assumptions\\n- none")
+""")
+        w65a = _mk_fixture(root, "t65a", git_env=git_env)
+        q65a = root / "q65a.txt"
+        q65a.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        log65a = root / "impl65a.log"
+        c65a = _mk_config(
+            root, "t65a", [str(impl_tagged), "base", str(log65a), "{prompt}"], [str(rev_queue), str(q65a)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_tagged), "esc", str(log65a), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r65a = _run("phase2", "--repo", str(w65a), "--config", str(c65a), env=git_env)
+
+        w65b = _mk_fixture(root, "t65b", git_env=git_env)
+        q65b = root / "q65b.txt"
+        q65b.write_text("VERDICT: REJECT | CAUSE: impl_bug\nVERDICT: ACCEPT | CAUSE: none\n")
+        log65b = root / "impl65b.log"
+        c65b = _mk_config(
+            root, "t65b", [str(impl_tagged), "base", str(log65b), "{prompt}"], [str(rev_queue), str(q65b)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_tagged), "esc", str(log65b), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r65b = _run("phase2", "--repo", str(w65b), "--config", str(c65b), env=git_env)
+        st65b = _load_state(w65b)
+        impl_invs65b = [i.get("model_id") for i in st65b.get("invocations", []) if i.get("role") == "impl"]
+        rep65b_p = w65b / ".pipeline" / FEATURE / "impl-report.md"
+        rep65b = rep65b_p.read_text(encoding="utf-8") if rep65b_p.is_file() else ""
+        jrn65b = (w65b / ".pipeline" / FEATURE / "journal.md").read_text(encoding="utf-8")
+        check("65-implementer-escalated-activates-on-review-reject-only",
+              r65a.returncode == 0 and log65a.read_text().splitlines() == ["base"]
+              and r65b.returncode == 0 and log65b.read_text().splitlines() == ["base", "esc"]
+              and impl_invs65b == ["cheap-c", "strong-c"]
+              and "- implementer: `strong-c`" in rep65b
+              and "by=implementer:cheap-c" in jrn65b and "by=implementer:strong-c" in jrn65b,
+              f"r65a={r65a.returncode} r65b={r65b.returncode}/{r65b.stderr} impl_invs={impl_invs65b}")
+
+        # 66. implementer_escalated activates immediately on verify pre-gate failure retry (impl_failures >= 1)
+        impl_bad_verify = stubs / "impl-bad-verify.py"
+        _write_exe(impl_bad_verify, """#!/usr/bin/env python3
+import pathlib, subprocess, sys
+cnt_f = pathlib.Path(sys.argv[1])
+n = int(cnt_f.read_text()) if cnt_f.exists() else 0
+cnt_f.write_text(str(n + 1))
+pathlib.Path("broken.txt").write_text("bad\\n")
+subprocess.run(["git", "add", "broken.txt"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", "broken commit"], check=True)
+print("## Assumptions\\n- none")
+""")
+        impl_fix_verify = stubs / "impl-fix-verify.py"
+        _write_exe(impl_fix_verify, """#!/usr/bin/env python3
+import pathlib, subprocess, sys
+cnt_f = pathlib.Path(sys.argv[1])
+n = int(cnt_f.read_text()) if cnt_f.exists() else 0
+cnt_f.write_text(str(n + 1))
+p = pathlib.Path("broken.txt")
+if p.exists():
+    p.unlink()
+pathlib.Path("fixed.txt").write_text("ok\\n")
+subprocess.run(["git", "add", "-A"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", "fixed commit"], check=True)
+print("## Assumptions\\n- fixed by escalated implementer")
+""")
+        w66 = _mk_fixture(root, "t66", verify_cmds=["test -f fixed.txt"], git_env=git_env)
+        q66 = root / "q66.txt"
+        q66.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        base66_cnt = root / "impl66-base"
+        esc66_cnt = root / "impl66-esc"
+        c66 = _mk_config(
+            root, "t66", [str(impl_bad_verify), str(base66_cnt), "{prompt}"], [str(rev_queue), str(q66)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_fix_verify), str(esc66_cnt), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r66 = _run("phase2", "--repo", str(w66), "--config", str(c66), env=git_env)
+        st66 = _load_state(w66)
+        impl_invs66 = [i.get("model_id") for i in st66.get("invocations", []) if i.get("role") == "impl"]
+
+        # 66b: Stopping after verify failure #1 preserves verify_failures=1 + impl_failures=1 bound to auth seq
+        w66b = _mk_fixture(root, "t66b", verify_cmds=["test -f fixed.txt"], git_env=git_env)
+        q66b = root / "q66b.txt"
+        q66b.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        base66b_cnt = root / "impl66b-base"
+        esc66b_cnt = root / "impl66b-esc"
+        _write_state(w66b, {
+            "feature": FEATURE,
+            "status": "stopped_by_user",
+            "impl_failures": 1,
+            "verify_failures": 1,
+            "impl_failures_seq": 1,
+            "invocations": [{"role": "impl", "model_id": "cheap-c"}],
+        })
+        c66b = _mk_config(
+            root, "t66b", [str(impl_bad_verify), str(base66b_cnt), "{prompt}"], [str(rev_queue), str(q66b)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="frontier-b",
+            impl_escalated_cmd=[str(impl_fix_verify), str(esc66b_cnt), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r66b = _run("resume", "--repo", str(w66b), "--feature", FEATURE, "--config", str(c66b), env=git_env)
+        st66b = _load_state(w66b)
+
+        # 66c: First retry after clean-commit failure stays on base model (no premature escalation)
+        impl_nc_once = stubs / "impl-nc-once.py"
+        _write_exe(impl_nc_once, """#!/usr/bin/env python3
+import pathlib, subprocess, sys
+tag, log_f = sys.argv[1], pathlib.Path(sys.argv[2])
+prev = log_f.read_text(encoding="utf-8").splitlines() if log_f.exists() else []
+log_f.write_text("\\n".join(prev + [tag]) + "\\n", encoding="utf-8")
+if not prev:
+    print("## Assumptions\\n- forgot commit")
+    raise SystemExit(0)
+pathlib.Path("delivered.txt").write_text("ok\\n", encoding="utf-8")
+subprocess.run(["git", "add", "delivered.txt"], check=True)
+subprocess.run(["git", "commit", "--quiet", "-m", "commit on retry"], check=True)
+print("## Assumptions\\n- committed on retry")
+""")
+        w66c = _mk_fixture(root, "t66c", git_env=git_env)
+        q66c = root / "q66c.txt"
+        q66c.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        log66c = root / "impl66c.log"
+        c66c = _mk_config(
+            root, "t66c", [str(impl_nc_once), "base", str(log66c), "{prompt}"], [str(rev_queue), str(q66c)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_nc_once), "esc", str(log66c), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r66c = _run("phase2", "--repo", str(w66c), "--config", str(c66c), env=git_env)
+
+        # 66d: Exhausted retry cap bound to current seq blocks before attempt 3; stale seq from prior handoff resets
+        w66d = _mk_fixture(root, "t66d", git_env=git_env)
+        q66d = root / "q66d.txt"
+        q66d.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        log66d = root / "impl66d.log"
+        _write_state(w66d, {
+            "feature": FEATURE,
+            "status": "stopped_by_user",
+            "impl_failures": 2,
+            "verify_failures": 2,
+            "impl_failures_seq": 1,
+        })
+        c66d = _mk_config(
+            root, "t66d", [str(impl_tagged), "base", str(log66d), "{prompt}"], [str(rev_queue), str(q66d)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_tagged), "esc", str(log66d), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r66d_cap = _run("phase2", "--repo", str(w66d), "--config", str(c66d), env=git_env)
+        # New hunt->impl handoff at seq=2 must NOT inherit stale impl_failures from seq=1
+        w66e = _mk_fixture(root, "t66e", tail_trans="hunt→impl · completed", git_env=git_env)
+        _write_state(w66e, {
+            "feature": FEATURE,
+            "status": "blocked",
+            "impl_failures": 2,
+            "verify_failures": 2,
+            "impl_failures_seq": 99,
+        })
+        log66e = root / "impl66e.log"
+        c66e = _mk_config(
+            root, "t66e", [str(impl_tagged), "base", str(log66e), "{prompt}"], [str(rev_queue), str(q66d)],
+            impl_model="cheap-c", impl_escalated_cmd=[str(impl_tagged), "esc", str(log66e), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r66e = _run("phase2", "--repo", str(w66e), "--config", str(c66e), env=git_env)
+        cur66 = json.loads((w66 / ".pipeline" / "current.json").read_text(encoding="utf-8"))
+        check("66-implementer-escalated-activates-on-verify-retry",
+              r66.returncode == 0 and base66_cnt.read_text().strip() == "1" and esc66_cnt.read_text().strip() == "1"
+              and impl_invs66 == ["cheap-c", "strong-c"]
+              and "impl_models" not in cur66
+              and "- implementer: `strong-c`" in (w66 / ".pipeline" / FEATURE / "impl-report.md").read_text(encoding="utf-8")
+              and "- escalated: `true`" in (w66 / ".pipeline" / FEATURE / "impl-report.md").read_text(encoding="utf-8")
+              and "- contributors: `cheap-c`, `strong-c`" in (w66 / ".pipeline" / FEATURE / "impl-report.md").read_text(encoding="utf-8")
+              and r66b.returncode == 0 and not base66b_cnt.exists() and esc66b_cnt.read_text().strip() == "1"
+              and st66b.get("impl_failures") == 0 and st66b.get("verify_failures") == 0
+              and r66c.returncode == 0 and log66c.read_text().splitlines() == ["base", "base"]
+              and r66d_cap.returncode == 2 and not log66d.exists()
+              and r66e.returncode == 0 and log66e.read_text().splitlines() == ["base"],
+              f"r66={r66.returncode}/{r66.stderr} r66b={r66b.returncode} r66c={r66c.returncode}/{log66c.read_text() if log66c.exists() else ''} "
+              f"r66d={r66d_cap.returncode} r66e={r66e.returncode}/{r66e.stderr}")
+
+        # 67. reviewer == implementer_escalated fails closed (exit 4, 0 calls) across commands + bad schema exits 64
+        w67_rp = _mk_fixture(root, "t67rp", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
+        q67 = root / "q67.txt"
+        q67.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c67_col = _mk_config(
+            root, "t67col", [str(impl_ok), str(root / "impl67"), "{prompt}"], [str(rev_queue), str(q67)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="STRONG-C",
+            impl_escalated_cmd=[str(impl_ok), str(root / "impl67e"), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r67_rp = _run("review-plan", "--repo", str(w67_rp), "--config", str(c67_col), env=git_env)
+        w67_p2 = _mk_fixture(root, "t67p2", git_env=git_env)
+        r67_p2 = _run("phase2", "--repo", str(w67_p2), "--config", str(c67_col), env=git_env)
+        w67_run = _mk_fresh_repo(root, "t67run", git_env=git_env)
+        r67_run = _run("run", "--repo", str(w67_run), "--feature", FEATURE, "--idea", "col", "--config", str(c67_col), env=git_env)
+        r67_bg = _run("run", "--repo", str(w67_run), "--feature", FEATURE, "--idea", "col", "--config", str(c67_col), "--background", env=git_env)
+        c67_bad = root / "runners-t67bad.json"
+        c67_bad.write_text(json.dumps({
+            "planner": {"model_id": "frontier-a", "argv": [str(planner_frontier), FEATURE, "{prompt}"]},
+            "implementer": {"model_id": "cheap-c", "argv": [str(impl_ok), str(root / "impl67b"), "{prompt}"]},
+            "implementer_escalated": "not-an-object",
+            "reviewer": {"model_id": "frontier-b", "argv": [str(rev_queue), str(q67)], "prompt_via": "stdin"},
+        }), encoding="utf-8")
+        r67_bad = _run("phase2", "--repo", str(w67_p2), "--config", str(c67_bad), env=git_env)
+        c67_null = root / "runners-t67null.json"
+        c67_null.write_text(json.dumps({
+            "planner": {"model_id": "frontier-a", "argv": [str(planner_frontier), FEATURE, "{prompt}"]},
+            "implementer": {"model_id": "cheap-c", "argv": [str(impl_ok), str(root / "impl67n"), "{prompt}"]},
+            "implementer_escalated": None,
+            "reviewer": {"model_id": "frontier-b", "argv": [str(rev_queue), str(q67)], "prompt_via": "stdin"},
+        }), encoding="utf-8")
+        r67_null = _run("phase2", "--repo", str(w67_p2), "--config", str(c67_null), env=git_env)
+        check("67-implementer-escalated-separation-and-schema-fail-closed",
+              r67_rp.returncode == 4 and "implementer_escalated" in r67_rp.stderr
+              and r67_p2.returncode == 4 and "implementer_escalated" in r67_p2.stderr
+              and r67_run.returncode == 4 and "implementer_escalated" in r67_run.stderr
+              and r67_bg.returncode == 4 and "implementer_escalated" in r67_bg.stderr
+              and q67.read_text() == "VERDICT: ACCEPT | CAUSE: none\n"
+              and r67_bad.returncode == 64 and r67_null.returncode == 64,
+              f"rp={r67_rp.returncode}/{r67_rp.stderr} p2={r67_p2.returncode} run={r67_run.returncode} bg={r67_bg.returncode} bad={r67_bad.returncode} null={r67_null.returncode}")
+
+        # 68. Cross-resume historical guard blocks swapping reviewer to a prior implementer_escalated model even after removing it from config
+        w68 = _mk_fixture(root, "t68", git_env=git_env)
+        q68 = root / "q68.txt"
+        q68.write_text("VERDICT: REJECT | CAUSE: impl_bug\nGARBAGE_FAIL_CLOSED\n")
+        log68 = root / "impl68.log"
+        c68a = _mk_config(
+            root, "t68a", [str(impl_tagged), "base", str(log68), "{prompt}"], [str(rev_queue), str(q68)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="frontier-b",
+            impl_escalated_cmd=[str(impl_tagged), "esc", str(log68), "{prompt}"],
+            impl_escalated_model="strong-c",
+        )
+        r68a = _run("phase2", "--repo", str(w68), "--config", str(c68a), env=git_env)
+        # Now remove implementer_escalated from config and try resuming with reviewer=strong-c
+        q68b = root / "q68b.txt"
+        q68b.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c68b = _mk_config(
+            root, "t68b", [str(impl_tagged), "base2", str(log68), "{prompt}"], [str(rev_queue), str(q68b)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="cheap-c", rev_model="strong-c",
+        )
+        r68b = _run("resume", "--repo", str(w68), "--feature", FEATURE, "--config", str(c68b), env=git_env)
+        # Even if state.json were absent, Step 4 resume parses impl-report.md + journal.md and still blocks!
+        st68_p = Path(_git(w68, "rev-parse", "--path-format=absolute", "--git-common-dir", env=git_env)) / "pipeline-runs" / FEATURE / "state.json"
+        if st68_p.exists():
+            st68_p.unlink()
+        r68c = _run("phase2", "--repo", str(w68), "--config", str(c68b), env=git_env)
+
+        # 68d: Base A commits failing code, escalated B fixes it, reviewer fails before ACCEPT;
+        # after local state.json is deleted (fresh clone), swapping base->C and reviewer->A MUST STILL BLOCK,
+        # and resuming directly into Step 4 with valid reviewer R restores implementer_model=B & escalated=True!
+        w68d = _mk_fixture(root, "t68d", verify_cmds=["test -f fixed.txt"], git_env=git_env)
+        q68d = root / "q68d.txt"
+        q68d.write_text("GARBAGE_FAIL_CLOSED\n")
+        c68d_a = _mk_config(
+            root, "t68da", [str(impl_bad_verify), str(root / "impl68d-a"), "{prompt}"], [str(rev_queue), str(q68d)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="model-a", rev_model="frontier-b",
+            impl_escalated_cmd=[str(impl_fix_verify), str(root / "impl68d-b"), "{prompt}"],
+            impl_escalated_model="model-b",
+        )
+        r68d_1 = _run("phase2", "--repo", str(w68d), "--config", str(c68d_a), env=git_env)
+        st68d_p = Path(_git(w68d, "rev-parse", "--path-format=absolute", "--git-common-dir", env=git_env)) / "pipeline-runs" / FEATURE / "state.json"
+        if st68d_p.exists():
+            st68d_p.unlink()
+        q68d_2 = root / "q68d2.txt"
+        q68d_2.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c68d_bad = _mk_config(
+            root, "t68dbad", [str(impl_ok), str(root / "impl68d-c"), "{prompt}"], [str(rev_queue), str(q68d_2)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="model-c", rev_model="model-a",
+            impl_escalated_cmd=[str(impl_ok), str(root / "impl68d-b2"), "{prompt}"],
+            impl_escalated_model="model-b",
+        )
+        r68d_block = _run("phase2", "--repo", str(w68d), "--config", str(c68d_bad), env=git_env)
+        c68d_ok = _mk_config(
+            root, "t68dok", [str(impl_ok), str(root / "impl68d-c2"), "{prompt}"], [str(rev_queue), str(q68d_2)],
+            planner_cmd=[str(planner_frontier), FEATURE, "{prompt}"],
+            planner_model="frontier-a", impl_model="model-c", rev_model="frontier-r",
+        )
+        # Standalone phase2 WITHOUT implementer_escalated in config must STILL restore implementer_model=model-b & escalated=True
+        r68d_ok = _run("phase2", "--repo", str(w68d), "--config", str(c68d_ok), env=git_env)
+        st68d_ok = _load_state(w68d)
+
+        # 68e: Base A fails verify, escalated B crashes (rc=1) -> journal persists [contributors: `model-a`, `model-b`]
+        impl_crash = stubs / "impl-crash.py"
+        _write_exe(impl_crash, "#!/usr/bin/env python3\nimport sys\nprint('boom', file=sys.stderr)\nsys.exit(1)\n")
+        w68e = _mk_fixture(root, "t68e", verify_cmds=["test -f fixed.txt"], git_env=git_env)
+        q68e = root / "q68e.txt"
+        q68e.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        c68e = _mk_config(
+            root, "t68e", [str(impl_bad_verify), str(root / "impl68e-a"), "{prompt}"], [str(rev_queue), str(q68e)],
+            impl_model="model-a", rev_model="frontier-b",
+            impl_escalated_cmd=[str(impl_crash), "{prompt}"], impl_escalated_model="model-b",
+        )
+        r68e = _run("phase2", "--repo", str(w68e), "--config", str(c68e), env=git_env)
+        jrn68e = (w68e / ".pipeline" / FEATURE / "journal.md").read_text(encoding="utf-8")
+        check("68-historical-guard-blocks-reviewer-swap-to-prior-escalated-impl",
+              r68a.returncode == 4
+              and r68b.returncode == 4 and "model-separation failed" in r68b.stderr
+              and r68c.returncode == 4 and "model-separation failed" in r68c.stderr
+              and q68b.read_text() == "VERDICT: ACCEPT | CAUSE: none\n"
+              and r68d_1.returncode == 4
+              and r68d_block.returncode == 4 and "model-separation failed" in r68d_block.stderr
+              and r68d_ok.returncode == 0
+              and st68d_ok.get("implementer_model") == "model-b"
+              and st68d_ok.get("escalated") is True
+              and r68e.returncode == 4 and "[contributors: `model-a`, `model-b`]" in jrn68e,
+              f"r68a={r68a.returncode} r68b={r68b.returncode}/{r68b.stderr} r68c={r68c.returncode}/{r68c.stderr} "
+              f"r68d={r68d_1.returncode}/{r68d_block.returncode}/{r68d_ok.returncode} st68d={st68d_ok} r68e={r68e.returncode}")
 
     print(f"---\n{passed}/{passed + failed} cases passed ({failed} failed)")
     return 0 if failed == 0 else 1

@@ -314,7 +314,7 @@ def _validate_role_cfg(cfg, role_name):
     has_placeholder = any(("{prompt}" in a or "{prompt_file}" in a) for a in argv)
     if prompt_via == "arg" and not has_placeholder:
         _die(64, f"config '{role_name}.argv' needs '{{prompt}}', '{{prompt_file}}', or prompt_via='stdin'")
-    default_timeout = {"planner": 900, "implementer": 1800, "reviewer": 600}.get(role_name, 600)
+    default_timeout = {"planner": 900, "implementer": 1800, "implementer_escalated": 1800, "reviewer": 600}.get(role_name, 600)
     timeout_s = _validate_positive_finite(
         rcfg.get("timeout_s", default_timeout),
         f"config '{role_name}.timeout_s'",
@@ -325,6 +325,12 @@ def _validate_role_cfg(cfg, role_name):
         "prompt_via": prompt_via,
         "timeout_s": timeout_s,
     }
+
+
+def _validate_optional_role_cfg(cfg, role_name):
+    if role_name not in cfg:
+        return None
+    return _validate_role_cfg(cfg, role_name)
 
 
 USAGE_FIELDS = (
@@ -1306,7 +1312,7 @@ def _resolve_planner_model(cli_model, cur_model, plan_model):
     return next(iter(candidates.values()))
 
 
-def _check_model_separation(reviewer_model, planner_model, implementer_model=None):
+def _check_model_separation(reviewer_model, planner_model, implementer_model=None, escalated_implementer_model=None):
     rm = _norm_model(reviewer_model)
     pm = _norm_model(planner_model)
     if not rm or not pm:
@@ -1319,6 +1325,12 @@ def _check_model_separation(reviewer_model, planner_model, implementer_model=Non
             _die(4, "model-separation failed: implementer model_id is empty")
         if rm == im:
             _die(4, f"model-separation failed: reviewer ({reviewer_model}) == implementer ({implementer_model})")
+    if escalated_implementer_model is not None:
+        em = _norm_model(escalated_implementer_model)
+        if not em:
+            _die(4, "model-separation failed: implementer_escalated model_id is empty")
+        if rm == em:
+            _die(4, f"model-separation failed: reviewer ({reviewer_model}) == implementer_escalated ({escalated_implementer_model})")
 
 
 def _read_run_state(state_dir):
@@ -1350,6 +1362,50 @@ def _historical_contributors(state, feature):
         if role not in ("planner", "impl") or not isinstance(model_id, str) or not model_id.strip():
             continue
         contributors.append((role, model_id.strip()))
+    return contributors
+
+
+def _repo_recorded_contributors(repo, feature, cur=None):
+    """Extract durable planner/impl contributors from committed repo metadata (journal, impl-report, current.json)."""
+    contributors = []
+    if isinstance(cur, dict) and cur.get("feature") == feature:
+        pm = cur.get("planner_model")
+        if isinstance(pm, str) and pm.strip():
+            contributors.append(("planner", pm.strip()))
+    journal_path = Path(repo) / ".pipeline" / feature / "journal.md"
+    if journal_path.is_file():
+        try:
+            for line in journal_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = JOURNAL_HEADER_RE.match(line)
+                if m:
+                    by_tag = m.group(3).strip()
+                    if by_tag.startswith("implementer:") and by_tag[len("implementer:"):].strip():
+                        contributors.append(("impl", by_tag[len("implementer:"):].strip()))
+                    elif by_tag.startswith("planner:") and by_tag[len("planner:"):].strip():
+                        contributors.append(("planner", by_tag[len("planner:"):].strip()))
+                    continue
+                if line.startswith("done:"):
+                    mc = re.search(r"\[contributors:\s*([^\]]+)\]", line)
+                    if mc:
+                        for tok in re.findall(r"`([^`]+)`", mc.group(1)):
+                            if tok.strip():
+                                contributors.append(("impl", tok.strip()))
+        except OSError:
+            pass
+    impl_report = Path(repo) / ".pipeline" / feature / "impl-report.md"
+    if impl_report.is_file():
+        try:
+            txt = impl_report.read_text(encoding="utf-8", errors="replace")
+            mm = re.search(r"(?m)^- implementer:\s*`([^`]+)`\s*$", txt)
+            if mm and mm.group(1).strip():
+                contributors.append(("impl", mm.group(1).strip()))
+            mc = re.search(r"(?m)^- contributors:\s*(.+)$", txt)
+            if mc:
+                for tok in re.findall(r"`([^`]+)`", mc.group(1)):
+                    if tok.strip():
+                        contributors.append(("impl", tok.strip()))
+        except OSError:
+            pass
     return contributors
 
 
@@ -1733,7 +1789,7 @@ def _ensure_worktree(repo, common_dir, trunk_branch, feature, fetch_remote=False
     return wt_dir, feat_branch
 
 
-def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push, state_dir=None, config_planner_model=None):
+def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, rev_cfg, impl_model, planner_model_hint, do_push, state_dir=None, config_planner_model=None, impl_escalated_model=None):
     """Execute ONE Step 2 (plan-review) verdict under an already-held repo lock.
 
     Returns (rc, new_trunk_head, info_dict).
@@ -1751,10 +1807,18 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
         _die(4, f"plan.md invalid: {', '.join(errs)}")
 
     planner_model = _resolve_planner_model(planner_model_hint, cur.get("planner_model"), meta.get("planner_model"))
-    _check_model_separation(rev_cfg["model_id"], planner_model=planner_model, implementer_model=impl_model)
+    _check_model_separation(
+        rev_cfg["model_id"],
+        planner_model=planner_model,
+        implementer_model=impl_model,
+        escalated_implementer_model=impl_escalated_model,
+    )
     _check_historical_model_separation(
         rev_cfg["model_id"], _read_run_state(state_dir), feature,
-        contributors=(("planner", planner_model), ("planner", config_planner_model), ("impl", impl_model)),
+        contributors=_repo_recorded_contributors(repo, feature, cur) + [
+            ("planner", planner_model), ("planner", config_planner_model),
+            ("impl", impl_model), ("impl", impl_escalated_model),
+        ],
     )
 
     rejects = int(cur.get("plan_rejects", 0) or 0)
@@ -1841,6 +1905,8 @@ def cmd_review_plan(args, cfg):
     impl_model = None
     if "implementer" in cfg:
         impl_model = _validate_role_cfg(cfg, "implementer")["model_id"]
+    impl_escalated_cfg = _validate_optional_role_cfg(cfg, "implementer_escalated")
+    impl_escalated_model = impl_escalated_cfg["model_id"] if impl_escalated_cfg else None
 
     with _repo_lock(repo):
         cur_path = repo / ".pipeline" / "current.json"
@@ -1855,6 +1921,7 @@ def cmd_review_plan(args, cfg):
             rev_cfg, impl_model, args.planner_model, args.push,
             state_dir=_run_dir_for(repo, feature),
             config_planner_model=_optional_role_model(cfg, "planner"),
+            impl_escalated_model=impl_escalated_model,
         )
         return rc
 
@@ -1965,7 +2032,7 @@ def _ensure_remote_feature_sha(wt_dir, feat_branch, expected_sha):
         _die(4, f"remote {feat_branch} SHA mismatch after push (remote={remote_sha or '<absent>'}, expected={expected_sha})")
 
 
-def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None, state_dir=None, config_planner_model=None):
+def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_head, impl_cfg, rev_cfg, planner_model_hint, verify_timeout, do_push, state_cb=None, state_dir=None, config_planner_model=None, impl_escalated_cfg=None):
     """Run Phase II (Step 3 <-> verify <-> Step 4) under an already-held repo lock."""
     def _emit(**kw):
         if state_cb is not None:
@@ -1982,15 +2049,25 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
     if errs:
         _die(4, f"plan.md invalid: {', '.join(errs)}")
 
+    impl_escalated_model = impl_escalated_cfg["model_id"] if impl_escalated_cfg else None
     planner_model = _resolve_planner_model(planner_model_hint, cur.get("planner_model"), meta.get("planner_model"))
-    _check_model_separation(rev_cfg["model_id"], planner_model=planner_model, implementer_model=impl_cfg["model_id"])
+    _check_model_separation(
+        rev_cfg["model_id"],
+        planner_model=planner_model,
+        implementer_model=impl_cfg["model_id"],
+        escalated_implementer_model=impl_escalated_model,
+    )
+    prior_p2_state = _read_run_state(state_dir)
     _check_historical_model_separation(
-        rev_cfg["model_id"], _read_run_state(state_dir), feature,
-        contributors=(("planner", planner_model), ("planner", config_planner_model), ("impl", impl_cfg["model_id"])),
+        rev_cfg["model_id"], prior_p2_state, feature,
+        contributors=_repo_recorded_contributors(repo, feature, cur) + [
+            ("planner", planner_model), ("planner", config_planner_model),
+            ("impl", impl_cfg["model_id"]), ("impl", impl_escalated_model),
+        ],
     )
 
     journal_path = repo / ".pipeline" / feature / "journal.md"
-    _, tail_trans, tail_by, tail_output = _read_journal_tail_strict(journal_path)
+    tail_seq, tail_trans, tail_by, tail_output = _read_journal_tail_strict(journal_path)
     if tail_trans not in PHASE2_ALLOWED_TAILS:
         _die(4, f"journal tail '{tail_trans}' does not authorize phase2 (need one of {PHASE2_ALLOWED_TAILS})")
 
@@ -2011,11 +2088,63 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 
     resume_step4 = (tail_trans == "impl→review · completed")
     recorded_impl_model = None
+    active_auth_seq = tail_seq
     impl_failures = 0
+    verify_failures = 0
+    if (
+        not resume_step4
+        and not _state_has_foreign_feature(prior_p2_state, feature)
+        and prior_p2_state.get("impl_failures_seq") == active_auth_seq
+    ):
+        saved_if = prior_p2_state.get("impl_failures")
+        if isinstance(saved_if, int) and not isinstance(saved_if, bool) and saved_if > 0:
+            impl_failures = saved_if
+        saved_vf = prior_p2_state.get("verify_failures")
+        if isinstance(saved_vf, int) and not isinstance(saved_vf, bool) and saved_vf > 0:
+            verify_failures = saved_vf
+        if impl_failures > 0 and not feedback:
+            feedback = "Previous Step 3 attempt in this round failed commit/verify checks; inspect worktree and ensure all verify commands pass cleanly.\n"
+
+    impl_contributors = []
+    for _r, _m in _repo_recorded_contributors(repo, feature, cur) + _historical_contributors(prior_p2_state, feature):
+        if _r == "impl" and _m and not any(_norm_model(x) == _norm_model(_m) for x in impl_contributors):
+            impl_contributors.append(_m)
+
+    def _contrib_tag():
+        return " [contributors: " + ", ".join(f"`{m}`" for m in impl_contributors) + "]" if impl_contributors else ""
 
     while review_rejects < MAX_REJECTS:
         if not resume_step4:
-            _emit(status="running", phase="phase2", step="impl", review_rejects=review_rejects, worktree=str(wt_dir), branch=feat_branch)
+            if impl_failures >= MAX_IMPL_FAILURES_PER_ROUND:
+                last_m = impl_contributors[-1] if impl_contributors else impl_cfg["model_id"]
+                cur["stage"] = "blocked"
+                _write_json(cur_path, cur)
+                _append_journal(
+                    journal_path, "impl", "human", "blocked", f"implementer:{last_m}",
+                    f"implementer retry cap already reached ({impl_failures}/{MAX_IMPL_FAILURES_PER_ROUND}){_contrib_tag()}",
+                    feat_branch,
+                    [f"Human intervention required: Step 3 retry budget exhausted in {wt_dir}."],
+                )
+                trunk_head = _commit_trunk(repo, trunk_head, [cur_path, journal_path], f"pipeline({feature}): impl blocked", do_push, trunk)
+                _emit(status="blocked", phase="phase2", step="impl", reason="retry cap exhausted", exit_code=2)
+                print("PHASE2 BLOCKED stage=impl reason=retry cap exhausted")
+                return 2
+            is_escalated = impl_escalated_cfg is not None and (review_rejects >= 1 or verify_failures >= 1)
+            active_impl_cfg = impl_escalated_cfg if is_escalated else impl_cfg
+            recorded_impl_model = active_impl_cfg["model_id"]
+            if not any(_norm_model(x) == _norm_model(recorded_impl_model) for x in impl_contributors):
+                impl_contributors.append(recorded_impl_model)
+            _emit(
+                status="running", phase="phase2", step="impl", review_rejects=review_rejects,
+                worktree=str(wt_dir), branch=feat_branch,
+                implementer_model=active_impl_cfg["model_id"], escalated=is_escalated,
+                impl_failures=impl_failures, verify_failures=verify_failures, impl_failures_seq=active_auth_seq,
+            )
+            _log(
+                f"Step 3 (implementer:{active_impl_cfg['model_id']}"
+                f"{' [escalated]' if is_escalated else ''}) "
+                f"round={review_rejects + 1} attempt={impl_failures + 1} for {feature}"
+            )
             before_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
             impl_prompt = (
                 f"You are Step 3 (pipeline-impl) for feature '{feature}' on branch '{feat_branch}' "
@@ -2031,14 +2160,14 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             if feedback:
                 impl_prompt += f"\n--- FEEDBACK TO ADDRESS ---\n{feedback}\n"
 
-            rc, out, err, timed_out, impl_usage = _invoke_and_record(impl_cfg, impl_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="impl", feature=feature)
+            rc, out, err, timed_out, impl_usage = _invoke_and_record(active_impl_cfg, impl_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="impl", feature=feature)
             if timed_out or rc != 0:
                 cur["stage"] = "blocked"
                 _write_json(cur_path, cur)
                 reason = f"timeout={timed_out} rc={rc}"
                 _append_journal(
-                    journal_path, "impl", "human", "blocked", f"implementer:{impl_cfg['model_id']}",
-                    f"implementer died ({reason}) — stopped per hard rule 2", feat_branch,
+                    journal_path, "impl", "human", "blocked", f"implementer:{active_impl_cfg['model_id']}",
+                    f"implementer died ({reason}) — stopped per hard rule 2{_contrib_tag()}", feat_branch,
                     [f"Human intervention required: implementer died ({reason}) in {wt_dir}."],
                 )
                 trunk_head = _commit_trunk(repo, trunk_head, [cur_path, journal_path], f"pipeline({feature}): impl died ({reason})", do_push, trunk)
@@ -2051,6 +2180,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 
             if cur_wt_br != feat_branch or dirty or after_sha == before_sha:
                 impl_failures += 1
+                _update_run_state(state_dir, impl_failures=impl_failures, verify_failures=verify_failures, impl_failures_seq=active_auth_seq)
                 reason = (
                     f"branch={cur_wt_br} expected_branch={feat_branch} "
                     f"dirty={bool(dirty)} head_advanced={after_sha != before_sha}"
@@ -2059,8 +2189,8 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                     cur["stage"] = "blocked"
                     _write_json(cur_path, cur)
                     _append_journal(
-                        journal_path, "impl", "human", "blocked", f"implementer:{impl_cfg['model_id']}",
-                        f"implementer failed clean-commit check {impl_failures}x ({reason})", feat_branch,
+                        journal_path, "impl", "human", "blocked", f"implementer:{active_impl_cfg['model_id']}",
+                        f"implementer failed clean-commit check {impl_failures}x ({reason}){_contrib_tag()}", feat_branch,
                         [f"Human intervention required: {reason} in {wt_dir}."],
                     )
                     trunk_head = _commit_trunk(repo, trunk_head, [cur_path, journal_path], f"pipeline({feature}): impl blocked", do_push, trunk)
@@ -2079,12 +2209,13 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                     forbid_hits.append(f"{f} (matches {hit})")
             if forbid_hits:
                 impl_failures += 1
+                _update_run_state(state_dir, impl_failures=impl_failures, verify_failures=verify_failures, impl_failures_seq=active_auth_seq)
                 if impl_failures >= MAX_IMPL_FAILURES_PER_ROUND:
                     cur["stage"] = "blocked"
                     _write_json(cur_path, cur)
                     _append_journal(
-                        journal_path, "impl", "human", "blocked", f"implementer:{impl_cfg['model_id']}",
-                        f"forbid-paths violation: {', '.join(forbid_hits)}", feat_branch,
+                        journal_path, "impl", "human", "blocked", f"implementer:{active_impl_cfg['model_id']}",
+                        f"forbid-paths violation: {', '.join(forbid_hits)}{_contrib_tag()}", feat_branch,
                         [f"Human intervention required: forbidden paths touched ({', '.join(forbid_hits)})."],
                     )
                     trunk_head = _commit_trunk(repo, trunk_head, [cur_path, journal_path], f"pipeline({feature}): impl forbid-paths blocked", do_push, trunk)
@@ -2098,13 +2229,15 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             verify_summary, verify_failed = _run_verify_pass(wt_dir, feat_branch, after_sha, verify_cmds, verify_timeout)
             if verify_failed is not None:
                 impl_failures += 1
+                verify_failures += 1
+                _update_run_state(state_dir, impl_failures=impl_failures, verify_failures=verify_failures, impl_failures_seq=active_auth_seq)
                 fcmd, frc, fto, ftail = verify_failed
                 if impl_failures >= MAX_IMPL_FAILURES_PER_ROUND:
                     cur["stage"] = "blocked"
                     _write_json(cur_path, cur)
                     _append_journal(
-                        journal_path, "impl", "human", "blocked", f"implementer:{impl_cfg['model_id']}",
-                        f"verify pre-gate failed {impl_failures}x on `{fcmd}` (rc={frc}, timeout={fto})", feat_branch,
+                        journal_path, "impl", "human", "blocked", f"implementer:{active_impl_cfg['model_id']}",
+                        f"verify pre-gate failed {impl_failures}x on `{fcmd}` (rc={frc}, timeout={fto}){_contrib_tag()}", feat_branch,
                         [f"Human intervention required: verify failed on `{fcmd}` in {wt_dir}."],
                     )
                     trunk_head = _commit_trunk(repo, trunk_head, [cur_path, journal_path], f"pipeline({feature}): verify pre-gate blocked", do_push, trunk)
@@ -2114,7 +2247,6 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                 feedback = f"Deterministic verify failed (rc={frc}, timeout={fto}) for `{fcmd}`:\n{ftail}\nFix and commit cleanly.\n"
                 continue
 
-            impl_failures = 0
             if do_push:
                 _ensure_remote_feature_sha(wt_dir, feat_branch, after_sha)
 
@@ -2126,12 +2258,15 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             else:
                 assumptions_block = "<!-- MISSING: implementer omitted the Assumptions section -->\n\n"
             impl_report = repo / ".pipeline" / feature / "impl-report.md"
+            contributors_line = ", ".join(f"`{m}`" for m in impl_contributors)
             impl_report.write_text(
                 f"# Implementation Report ({feature})\n\n"
                 f"- branch: `{feat_branch}`\n"
                 f"- base: `{base_sha}`\n"
                 f"- head: `{after_sha}`\n"
-                f"- implementer: `{impl_cfg['model_id']}`\n\n"
+                f"- implementer: `{active_impl_cfg['model_id']}`\n"
+                f"- escalated: `{'true' if is_escalated else 'false'}`\n"
+                f"- contributors: {contributors_line}\n\n"
                 f"## Commits\n\n```text\n{commits_log}\n```\n\n"
                 + assumptions_block
                 + "## Tests & Verify\n\n"
@@ -2142,19 +2277,35 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             cur["stage"] = "impl"
             _write_json(cur_path, cur)
             _append_journal(
-                journal_path, "impl", "review", "completed", f"implementer:{impl_cfg['model_id']}",
-                f"impl green on {feat_branch}@{after_sha[:10]} ({len(verify_summary)} verify cmds passed)",
+                journal_path, "impl", "review", "completed", f"implementer:{active_impl_cfg['model_id']}",
+                f"impl green on {feat_branch}@{after_sha[:10]} ({len(verify_summary)} verify cmds passed){_contrib_tag()}",
                 f"{feat_branch}@{after_sha}",
                 [f"Run pipeline-review on {feat_branch}@{after_sha}."],
             )
             trunk_head = _commit_trunk(repo, trunk_head, [impl_report, cur_path, journal_path], f"pipeline({feature}): impl @{after_sha[:10]}", do_push, trunk)
+            impl_failures = 0
+            verify_failures = 0
+            _update_run_state(state_dir, impl_failures=0, verify_failures=0, impl_failures_seq=None)
         else:
             resume_step4 = False
             impl_report = repo / ".pipeline" / feature / "impl-report.md"
             rec_impl_model, rec_sha = _parse_recorded_impl_meta(impl_report, tail_by, tail_output, feat_branch)
             recorded_impl_model = rec_impl_model
+            if not any(_norm_model(x) == _norm_model(rec_impl_model) for x in impl_contributors):
+                impl_contributors.append(rec_impl_model)
+            rep_txt_meta = impl_report.read_text(encoding="utf-8", errors="replace")
+            me = re.search(r"(?m)^- escalated:\s*`(true|false)`\s*$", rep_txt_meta)
+            if me:
+                rec_is_escalated = (me.group(1) == "true")
+            else:
+                rec_is_escalated = bool(
+                    impl_escalated_model and _norm_model(rec_impl_model) == _norm_model(impl_escalated_model)
+                )
+            _update_run_state(state_dir, implementer_model=rec_impl_model, escalated=rec_is_escalated)
+            _emit(implementer_model=rec_impl_model, escalated=rec_is_escalated)
             _check_historical_model_separation(
-                rev_cfg["model_id"], {}, feature, contributors=(("impl", rec_impl_model),),
+                rev_cfg["model_id"], {}, feature,
+                contributors=_repo_recorded_contributors(repo, feature, cur) + [("impl", m) for m in impl_contributors],
             )
             cur_wt_br = _git(wt_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
             after_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
@@ -2228,10 +2379,11 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             )
             _check_historical_model_separation(
                 rev_cfg["model_id"], _read_run_state(state_dir), feature,
-                contributors=(
+                contributors=_repo_recorded_contributors(repo, feature, cur) + [
                     ("planner", planner_model), ("planner", config_planner_model),
-                    ("impl", impl_cfg["model_id"]), ("impl", recorded_impl_model),
-                ),
+                    ("impl", impl_cfg["model_id"]), ("impl", impl_escalated_model),
+                    ("impl", recorded_impl_model),
+                ] + [("impl", m) for m in impl_contributors],
             )
             rrc, rout, rerr, rto, rev_usage = _invoke_and_record(rev_cfg, review_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="review", feature=feature)
             if rto or rrc != 0:
@@ -2317,12 +2469,15 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 
         cur["stage"] = "review"
         _write_json(cur_path, cur)
-        _append_journal(
+        active_auth_seq = _append_journal(
             journal_path, "review", "impl", "failed", by_tag,
             f"code review rejected ({review_rejects}/{MAX_REJECTS}, CAUSE: {cause})", rel_rev,
             [f"Run pipeline-impl to address {rel_rev}."],
         )
         trunk_head = _commit_trunk(repo, trunk_head, [rev_file, cur_path, journal_path], f"pipeline({feature}): review reject {review_rejects}/{MAX_REJECTS}", do_push, trunk)
+        impl_failures = 0
+        verify_failures = 0
+        _update_run_state(state_dir, impl_failures=0, verify_failures=0, impl_failures_seq=active_auth_seq)
         feedback = f"Code review rejection {review_rejects}/{MAX_REJECTS} (CAUSE: {cause}) from {rel_rev}:\n{rev_body.strip()}\n"
 
     return 2
@@ -2331,6 +2486,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 def cmd_phase2(args, cfg):
     repo = Path(args.repo).resolve()
     impl_cfg = _validate_role_cfg(cfg, "implementer")
+    impl_escalated_cfg = _validate_optional_role_cfg(cfg, "implementer_escalated")
     rev_cfg = _validate_role_cfg(cfg, "reviewer")
     verify_timeout = _validate_positive_finite(args.verify_timeout, "--verify-timeout")
 
@@ -2347,6 +2503,7 @@ def cmd_phase2(args, cfg):
             impl_cfg, rev_cfg, args.planner_model, verify_timeout, args.push,
             state_dir=_run_dir_for(repo, feature),
             config_planner_model=_optional_role_model(cfg, "planner"),
+            impl_escalated_cfg=impl_escalated_cfg,
         )
 
 
@@ -2592,6 +2749,10 @@ def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, 
         if foreign_history or (reset_usage and not preserve_history):
             bg_fields["invocations"] = []
             bg_fields["usage_summary"] = _aggregate_usage_summary([])
+            bg_fields["impl_failures"] = 0
+            bg_fields["verify_failures"] = 0
+            bg_fields["impl_failures_seq"] = None
+            bg_fields["escalated"] = False
     _update_run_state(run_dir, **bg_fields)
     with open(log_path, "a", encoding="utf-8") as log_fh:
         log_fh.write(f"\n=== [{_utc_now()}] spawning background {subcmd} for {feature} ===\n")
@@ -2613,9 +2774,16 @@ def _spawn_background(subcmd, args, repo, feature, config_path, idea_text=None, 
 def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_history=False, started_flag=None):
     plan_cfg = _validate_role_cfg(cfg, "planner")
     impl_cfg = _validate_role_cfg(cfg, "implementer")
+    impl_escalated_cfg = _validate_optional_role_cfg(cfg, "implementer_escalated")
+    impl_escalated_model = impl_escalated_cfg["model_id"] if impl_escalated_cfg else None
     rev_cfg = _validate_role_cfg(cfg, "reviewer")
     verify_timeout = _validate_positive_finite(args.verify_timeout, "--verify-timeout")
-    _check_model_separation(rev_cfg["model_id"], planner_model=plan_cfg["model_id"], implementer_model=impl_cfg["model_id"])
+    _check_model_separation(
+        rev_cfg["model_id"],
+        planner_model=plan_cfg["model_id"],
+        implementer_model=impl_cfg["model_id"],
+        escalated_implementer_model=impl_escalated_model,
+    )
 
     with _repo_lock(repo) as common_dir:
         prior_state = _read_run_state(state_dir)
@@ -2646,10 +2814,10 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_h
         if enforce_history or preserve_history:
             _check_historical_model_separation(
                 rev_cfg["model_id"], prior_state, feature,
-                contributors=(
+                contributors=_repo_recorded_contributors(repo, feature, cur) + [
                     ("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")),
-                    ("impl", impl_cfg["model_id"]),
-                ),
+                    ("impl", impl_cfg["model_id"]), ("impl", impl_escalated_model),
+                ],
             )
 
         _install_stop_handler(state_dir)
@@ -2663,6 +2831,7 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_h
             "step_started_at": started_at,
             "planner_model": plan_cfg["model_id"],
             "implementer_model": impl_cfg["model_id"],
+            "implementer_escalated_model": impl_escalated_model,
             "reviewer_model": rev_cfg["model_id"],
             # A new attempt is in flight even when the previous attempt completed successfully.
             # Retaining exit_code=0 here would make a SIGKILL during Step 1 look resettable on retry.
@@ -2671,6 +2840,10 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_h
         if _state_has_foreign_feature(prior_state, feature) or (existing_cur is None and not preserve_history):
             startup_fields["invocations"] = []
             startup_fields["usage_summary"] = _aggregate_usage_summary([])
+            startup_fields["impl_failures"] = 0
+            startup_fields["verify_failures"] = 0
+            startup_fields["impl_failures_seq"] = None
+            startup_fields["escalated"] = False
         _update_run_state(state_dir, **startup_fields)
         if started_flag is not None:
             started_flag[0] = True
@@ -2720,6 +2893,7 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_h
                     repo, feature, cur, cur_path, trunk, trunk_head,
                     rev_cfg, impl_cfg["model_id"], plan_cfg["model_id"], args.push,
                     state_dir=state_dir,
+                    impl_escalated_model=impl_escalated_model,
                 )
                 if rc2 == 0:
                     _log(f"Step 2 passed ({info2['verdict']}); entering Phase II (0 planner tokens from here)")
@@ -2753,6 +2927,7 @@ def _run_full_pipeline(args, cfg, repo, feature, idea_text, state_dir, enforce_h
             impl_cfg, rev_cfg, plan_cfg["model_id"], verify_timeout, args.push,
             state_cb=_state_cb,
             state_dir=state_dir,
+            impl_escalated_cfg=impl_escalated_cfg,
         )
 
 
@@ -2766,9 +2941,16 @@ def cmd_run(args, cfg):
     # Validate roles + separation + trunk cleanly before any detach!
     plan_cfg = _validate_role_cfg(cfg, "planner")
     impl_cfg = _validate_role_cfg(cfg, "implementer")
+    impl_escalated_cfg = _validate_optional_role_cfg(cfg, "implementer_escalated")
+    impl_escalated_model = impl_escalated_cfg["model_id"] if impl_escalated_cfg else None
     rev_cfg = _validate_role_cfg(cfg, "reviewer")
     _validate_positive_finite(args.verify_timeout, "--verify-timeout")
-    _check_model_separation(rev_cfg["model_id"], planner_model=plan_cfg["model_id"], implementer_model=impl_cfg["model_id"])
+    _check_model_separation(
+        rev_cfg["model_id"],
+        planner_model=plan_cfg["model_id"],
+        implementer_model=impl_cfg["model_id"],
+        escalated_implementer_model=impl_escalated_model,
+    )
 
     if args.background:
         cur_path = repo / ".pipeline" / "current.json"
@@ -2784,11 +2966,12 @@ def cmd_run(args, cfg):
         if preserve_history:
             _check_historical_model_separation(
                 rev_cfg["model_id"], prior_state, feature,
-                contributors=(
+                contributors=_repo_recorded_contributors(repo, feature, existing_cur) + [
                     ("planner", plan_cfg["model_id"]),
                     ("planner", existing_cur.get("planner_model") if existing_cur else None),
                     ("impl", impl_cfg["model_id"]),
-                ),
+                    ("impl", impl_escalated_model),
+                ],
             )
         plan_file = repo / ".pipeline" / feature / "plan.md"
         if tail_trans is None and not plan_file.is_file() and not idea_text:
@@ -2855,9 +3038,16 @@ def cmd_resume(args, cfg):
 
     plan_cfg = _validate_role_cfg(cfg, "planner")
     impl_cfg = _validate_role_cfg(cfg, "implementer")
+    impl_escalated_cfg = _validate_optional_role_cfg(cfg, "implementer_escalated")
+    impl_escalated_model = impl_escalated_cfg["model_id"] if impl_escalated_cfg else None
     rev_cfg = _validate_role_cfg(cfg, "reviewer")
     _validate_positive_finite(args.verify_timeout, "--verify-timeout")
-    _check_model_separation(rev_cfg["model_id"], planner_model=plan_cfg["model_id"], implementer_model=impl_cfg["model_id"])
+    _check_model_separation(
+        rev_cfg["model_id"],
+        planner_model=plan_cfg["model_id"],
+        implementer_model=impl_cfg["model_id"],
+        escalated_implementer_model=impl_escalated_model,
+    )
 
     if args.background:
         cur_path = repo / ".pipeline" / "current.json"
@@ -2874,7 +3064,10 @@ def cmd_resume(args, cfg):
         _check_resume_blocked(repo, feature, cur, tail_trans, answer_text, state_dir=_run_dir_for(repo, feature))
         _check_historical_model_separation(
             rev_cfg["model_id"], _read_run_state(_run_dir_for(repo, feature)), feature,
-            contributors=(("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")), ("impl", impl_cfg["model_id"])),
+            contributors=_repo_recorded_contributors(repo, feature, cur) + [
+                ("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")),
+                ("impl", impl_cfg["model_id"]), ("impl", impl_escalated_model),
+            ],
         )
         return _spawn_background("resume", args, repo, feature, args.config, answer_text=answer_text)
 
@@ -2898,7 +3091,10 @@ def cmd_resume(args, cfg):
         _check_resume_blocked(repo, feature, cur, tail_trans, answer_text, state_dir=state_dir)
         _check_historical_model_separation(
             rev_cfg["model_id"], _read_run_state(state_dir), feature,
-            contributors=(("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")), ("impl", impl_cfg["model_id"])),
+            contributors=_repo_recorded_contributors(repo, feature, cur) + [
+                ("planner", plan_cfg["model_id"]), ("planner", cur.get("planner_model")),
+                ("impl", impl_cfg["model_id"]), ("impl", impl_escalated_model),
+            ],
         )
 
         if answer_text:

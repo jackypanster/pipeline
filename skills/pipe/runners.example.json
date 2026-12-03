@@ -1,5 +1,5 @@
 {
-  "_comment": "Operator-local config (~/.config/pipeline/runners.json). NEVER commit to Git. Any model/CLI may fill any role as long as reviewer.model_id differs from BOTH planner.model_id and implementer.model_id AND each command explicitly binds its selected model.",
+  "_comment": "Operator-local config (~/.config/pipeline/runners.json). NEVER commit to Git. Any model/CLI may fill any role as long as reviewer.model_id differs from planner.model_id, implementer.model_id, and optional implementer_escalated.model_id (auto-used on review REJECT or verify retry) AND each command explicitly binds its selected model.",
   "planner": {
     "model_id": "Gemini 4 Neon (High)",
     "argv": ["agy", "--output-format", "json", "--mode", "auto", "--model", "Gemini 4 Neon (High)", "--dangerously-skip-permissions", "-p", "{prompt}"],
@@ -9,6 +9,12 @@
   "implementer": {
     "model_id": "group/pi-main",
     "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "group/pi-main", "--", "{prompt}"],
+    "prompt_via": "arg",
+    "timeout_s": 1800
+  },
+  "implementer_escalated": {
+    "model_id": "Orchestrator (Neon)",
+    "argv": ["agy", "--output-format", "json", "--mode", "auto", "--model", "Orchestrator (Neon)", "--dangerously-skip-permissions", "-p", "{prompt}"],
     "prompt_via": "arg",
     "timeout_s": 1800
   },
