@@ -31,6 +31,12 @@
       "prompt_via": "arg",
       "timeout_s": 1800
     },
+    "implementer_agy_orchestrator": {
+      "model_id": "Orchestrator (Neon)",
+      "argv": ["agy", "--output-format", "json", "--mode", "auto", "--model", "Orchestrator (Neon)", "--dangerously-skip-permissions", "-p", "{prompt}"],
+      "prompt_via": "arg",
+      "timeout_s": 1800
+    },
     "reviewer_claude": {
       "model_id": "opus",
       "argv": ["claude", "-p", "--output-format", "json", "--model", "opus", "--permission-mode", "plan", "{prompt}"],
