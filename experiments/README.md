@@ -4,11 +4,15 @@ Minimal, reversible companion experiment to `jackypanster/pipeline`, packaged as
 
 ## Local Install (Collision-Safe Multi-Runtime Symlinks)
 
-**Prerequisite**: this pilot lives on the experimental branch `exp/plite` of your working clone (`~/workspace/pipeline`, distinct from the read-only production consumer clone `~/.agents/pipeline`). Check out `exp/plite` before linking:
+> For cross-machine onboarding covering both default `pipe` (3-Agent 4-Step) and optional `plite`, see [`docs/QUICKSTART.md`](https://github.com/jackypanster/pipeline/blob/main/docs/QUICKSTART.md).
+
+**Prerequisite**: this pilot lives on the experimental branch `exp/plite` cloned at `~/workspace/pipeline-plite` (distinct from the read-only production consumer clone `~/.agents/pipeline` on `main`):
 
 ```bash
 ( set -e
-  SRC="$HOME/workspace/pipeline/experiments/plite-skill"
+  PLITE_REPO="$HOME/workspace/pipeline-plite"
+  [ -d "$PLITE_REPO" ] || git clone -b exp/plite https://github.com/jackypanster/pipeline.git "$PLITE_REPO"
+  SRC="$PLITE_REPO/experiments/plite-skill"
   [ -f "$SRC/SKILL.md" ]
   [ -x "$SRC/scripts/plite.py" ]
   CANON="$HOME/.agents/skills/plite"
@@ -59,10 +63,12 @@ Invoke naturally in each runtime (no need to specify agent or model names — de
   unlink_safe "$HOME/.claude/skills/plite" "../../.agents/skills/plite"
   unlink_safe "$HOME/.codex/skills/plite" "$HOME/.agents/skills/plite"
   unlink_safe "$HOME/.pi/agent/skills/plite" "../../../.agents/skills/plite"
-  unlink_safe "$HOME/.agents/skills/plite" "$HOME/workspace/pipeline/experiments/plite-skill"
-  unlink_safe "$HOME/.local/bin/plite" "$HOME/workspace/pipeline/experiments/plite-skill/scripts/plite.py"
+  unlink_safe "$HOME/.agents/skills/plite" "$HOME/workspace/pipeline-plite/experiments/plite-skill"
+  unlink_safe "$HOME/.local/bin/plite" "$HOME/workspace/pipeline-plite/experiments/plite-skill/scripts/plite.py"
 )
 ```
+
+**Update**: `git -C ~/workspace/pipeline-plite pull --ff-only`. If `~/.local/bin` is not in `$PATH`, invoke via `python3 ~/.agents/skills/plite/scripts/plite.py ...`.
 
 ## Admission Boundary (87.199)
 
