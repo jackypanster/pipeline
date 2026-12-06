@@ -9,9 +9,11 @@ Agent-native entry point to run the full **3-Agent 4-Step** workflow (`plan → 
 continuously without manually relaying context between agents.
 
 **Model-agnostic by design:** concrete CLIs and models live ONLY in operator-local
-`~/.config/pipeline/runners.json` (never in Git). Default preset uses Gemini 4 (`agy`) as `planner`,
-Pi (`pi`) as `implementer`, and GPT 6.2 (`codex`) as `reviewer`, and **any model or CLI can
-substitute any role** as long as `reviewer ≠ planner` and `reviewer ≠ implementer`.
+`~/.config/pipeline/runners.json` (never in Git). Pair **3 distinct vendors** when available:
+frontier reasoning model as `planner`, cheapest capable coding model as `implementer` (with optional
+`implementer_escalated` auto-upgrade on review reject or verify retry), and steadiest independent
+model as `reviewer` (`reviewer` must differ from `planner`, `implementer`, `implementer_escalated`,
+and all prior contributing models across `resume`).
 
 Runner path: `RUNNER="<this skill's base dir>/../pipeline-coordinate/scripts/run-loop.py"`
 

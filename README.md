@@ -53,17 +53,21 @@ done
 # Attach to local agent runtimes if present (runtimes reading ~/.agents/skills directly need none)
 for d in ~/.agents/pipeline/skills/*/; do [ -f "${d}SKILL.md" ] || continue; n=$(basename "$d")
   if [ -d ~/.claude ]; then mkdir -p ~/.claude/skills
-    [ -e ~/.claude/skills/$n ] || ln -s ../../.agents/skills/$n ~/.claude/skills/$n; fi
+    [ -e ~/.claude/skills/$n ] || [ -L ~/.claude/skills/$n ] || ln -s ../../.agents/skills/$n ~/.claude/skills/$n; fi
   if [ -d ~/.codex ]; then mkdir -p ~/.codex/skills
-    [ -e ~/.codex/skills/$n ] || ln -s ~/.agents/skills/$n ~/.codex/skills/$n; fi
+    [ -e ~/.codex/skills/$n ] || [ -L ~/.codex/skills/$n ] || ln -s ~/.agents/skills/$n ~/.codex/skills/$n; fi
 done
 if [ -d ~/.pi/agent ]; then mkdir -p ~/.pi/agent/skills
   for n in pipe pipeline-impl pipeline-preflight; do
-    [ -e ~/.pi/agent/skills/$n ] || ln -s ../../../.agents/skills/$n ~/.pi/agent/skills/$n
+    [ -e ~/.pi/agent/skills/$n ] || [ -L ~/.pi/agent/skills/$n ] || ln -s ../../../.agents/skills/$n ~/.pi/agent/skills/$n
   done
 fi
 echo "install OK" )
 ```
+
+*(Need the optional lightweight 2-agent companion `plite` for strictly low-risk single-card tweaks?
+See [docs/QUICKSTART.md](docs/QUICKSTART.md#12-安装-plite可选位于-expplite-分支) — `pipe` 3-Agent
+4-Step remains the default for most tasks.)*
 
 ### 2. Onboard any target Git repository (2 minutes)
 

@@ -2946,6 +2946,72 @@ print("## Assumptions\\n- committed on retry")
               f"r68a={r68a.returncode} r68b={r68b.returncode}/{r68b.stderr} r68c={r68c.returncode}/{r68c.stderr} "
               f"r68d={r68d_1.returncode}/{r68d_block.returncode}/{r68d_ok.returncode} st68d={st68d_ok} r68e={r68e.returncode}")
 
+        # 69. init-config reads ~/.codex/config.toml, falls back cleanly across heterogeneous CLIs, and emits NEEDS_EDIT on placeholders
+        fake_home69 = root / "home69"
+        (fake_home69 / ".codex").mkdir(parents=True)
+        (fake_home69 / ".codex" / "config.toml").write_text(
+            '# codex config\nmodel = "gpt-6.2-custom"\n\n[profiles.fast]\nmodel = "ignored-section-model"\n',
+            encoding="utf-8",
+        )
+        # 69a: claude + codex (no pi, no agy) -> planner=claude(opus), impl=claude(sonnet), reviewer=codex(gpt-6.2-custom), no NEEDS_EDIT
+        bin69_cc = root / "bin69-cc"
+        bin69_cc.mkdir()
+        for bname in ("claude", "codex"):
+            _write_exe(bin69_cc / bname, "#!/bin/sh\nexit 0\n")
+        env69_cc = git_env.copy()
+        env69_cc["HOME"] = str(fake_home69)
+        env69_cc["PATH"] = str(bin69_cc)
+        cfg69_cc = root / "gen69-cc.json"
+        r69_cc = _run("init-config", "--output", str(cfg69_cc), env=env69_cc)
+        g69_cc = json.loads(cfg69_cc.read_text()) if cfg69_cc.is_file() else {}
+
+        # 69b: agy + claude (no codex, no pi) -> planner=agy, impl=agy(Orchestrator (Neon)), reviewer=claude(opus), no NEEDS_EDIT
+        bin69_ac = root / "bin69-ac"
+        bin69_ac.mkdir()
+        for bname in ("agy", "claude"):
+            _write_exe(bin69_ac / bname, "#!/bin/sh\nexit 0\n")
+        env69_ac = git_env.copy()
+        env69_ac["HOME"] = str(fake_home69)
+        env69_ac["PATH"] = str(bin69_ac)
+        cfg69_ac = root / "gen69-ac.json"
+        r69_ac = _run("init-config", "--output", str(cfg69_ac), env=env69_ac)
+        g69_ac = json.loads(cfg69_ac.read_text()) if cfg69_ac.is_file() else {}
+
+        # 69c: pi-only machine -> pi for all 3 roles with explicit NEEDS_EDIT on reviewer,planner
+        bin69_pi = root / "bin69-pi"
+        bin69_pi.mkdir()
+        _write_exe(bin69_pi / "pi", "#!/bin/sh\nexit 0\n")
+        env69_pi = git_env.copy()
+        env69_pi["HOME"] = str(fake_home69)
+        env69_pi["PATH"] = str(bin69_pi)
+        cfg69_pi = root / "gen69-pi.json"
+        r69_pi = _run("init-config", "--output", str(cfg69_pi), env=env69_pi)
+        g69_pi = json.loads(cfg69_pi.read_text()) if cfg69_pi.is_file() else {}
+
+        # 69d: empty PATH (no CLIs) -> placeholders + NEEDS_EDIT roles=reviewer,planner,implementer
+        bin69_empty = root / "bin69-empty"
+        bin69_empty.mkdir()
+        env69_empty = git_env.copy()
+        env69_empty["HOME"] = str(fake_home69)
+        env69_empty["PATH"] = str(bin69_empty)
+        cfg69_empty = root / "gen69-empty.json"
+        r69_empty = _run("init-config", "--output", str(cfg69_empty), env=env69_empty)
+
+        check("69-init-config-cross-machine-fallbacks-toml-and-needs-edit",
+              r69_cc.returncode == 0 and "NEEDS_EDIT" not in r69_cc.stdout
+              and g69_cc.get("planner", {}).get("model_id") == "opus"
+              and g69_cc.get("implementer", {}).get("model_id") == "sonnet"
+              and g69_cc.get("reviewer", {}).get("model_id") == "gpt-6.2-custom"
+              and r69_ac.returncode == 0 and "NEEDS_EDIT" not in r69_ac.stdout
+              and g69_ac.get("reviewer", {}).get("model_id") == "opus"
+              and g69_ac.get("implementer", {}).get("model_id") == "Orchestrator (Neon)"
+              and g69_ac.get("planner", {}).get("model_id") != "opus"
+              and r69_pi.returncode == 0 and "NEEDS_EDIT roles=reviewer,planner" in r69_pi.stdout
+              and g69_pi.get("implementer", {}).get("model_id") == "group/pi-main"
+              and r69_empty.returncode == 0 and "NEEDS_EDIT roles=reviewer,planner,implementer" in r69_empty.stdout,
+              f"cc={r69_cc.returncode}/{r69_cc.stdout!r}/{g69_cc} ac={r69_ac.returncode}/{r69_ac.stdout!r}/{g69_ac} "
+              f"pi={r69_pi.returncode}/{r69_pi.stdout!r} empty={r69_empty.returncode}/{r69_empty.stdout!r}")
+
     print(f"---\n{passed}/{passed + failed} cases passed ({failed} failed)")
     return 0 if failed == 0 else 1
 

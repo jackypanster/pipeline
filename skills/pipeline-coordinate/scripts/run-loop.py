@@ -3338,7 +3338,7 @@ def _detect_codex_bin():
         for c in cands:
             if c.is_file() and os.access(str(c), os.X_OK):
                 return str(c)
-    return shutil.which("codex") or "codex"
+    return shutil.which("codex")
 
 
 def _read_local_json_field(path, key, default):
@@ -3347,6 +3347,22 @@ def _read_local_json_field(path, key, default):
         v = d.get(key) if isinstance(d, dict) else None
         if isinstance(v, str) and v.strip():
             return v.strip()
+    except Exception:
+        pass
+    return default
+
+
+def _read_local_toml_field(path, key, default):
+    try:
+        for raw_line in Path(path).expanduser().read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                break
+            m = re.match(rf"^{re.escape(key)}\s*=\s*(['\"])(.*?)\1\s*(?:#.*)?$", line)
+            if m and m.group(2).strip():
+                return m.group(2).strip()
     except Exception:
         pass
     return default
@@ -3362,21 +3378,84 @@ def cmd_init_config(args):
     pi_bin = shutil.which("pi")
     codex_bin = _detect_codex_bin()
 
-    if agy_bin:
-        agy_model = _read_local_json_field("~/.gemini/antigravity-cli/settings.json", "model", "Gemini 4 Neon (High)")
-        planner_cfg = {
+    agy_model = _read_local_json_field("~/.gemini/antigravity-cli/settings.json", "model", "Gemini 4 Neon (High)")
+    pi_model = _read_local_json_field("~/.pi/agent/settings.json", "defaultModel", "group/pi-main")
+    codex_model = _read_local_toml_field("~/.codex/config.toml", "model", "gpt-6.2-astra")
+
+    needs_edit = []
+
+    # Reviewer: prefer independent steadiest CLI (codex > claude > agy > placeholder).
+    reviewer_cli = None
+    if codex_bin:
+        reviewer_cli = "codex"
+        reviewer_cfg = {
+            "model_id": codex_model,
+            "argv": [codex_bin, "exec", "--json", "-s", "read-only", "-m", codex_model, "-"],
+            "prompt_via": "stdin",
+            "timeout_s": 600,
+        }
+    elif claude_bin and (agy_bin or pi_bin):
+        reviewer_cli = "claude"
+        reviewer_cfg = {
+            "model_id": "opus",
+            "argv": [claude_bin, "-p", "--output-format", "json", "--model", "opus", "--permission-mode", "plan", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 600,
+        }
+    elif agy_bin and (claude_bin or pi_bin):
+        reviewer_cli = "agy"
+        reviewer_cfg = {
             "model_id": agy_model,
             "argv": [agy_bin, "--output-format", "json", "--mode", "auto", "--model", agy_model, "--dangerously-skip-permissions", "-p", "{prompt}"],
             "prompt_via": "arg",
+            "timeout_s": 600,
+        }
+    elif pi_bin:
+        reviewer_cli = "pi"
+        rev_ph = "<reviewer-model-distinct-vendor>"
+        reviewer_cfg = {
+            "model_id": rev_ph,
+            "argv": [pi_bin, "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", rev_ph, "--", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 600,
+        }
+        needs_edit.append("reviewer")
+    else:
+        reviewer_cfg = {
+            "model_id": "reviewer-frontier-b",
+            "argv": ["<reviewer-cli>", "-p", "--model", "reviewer-frontier-b", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 600,
+        }
+        needs_edit.append("reviewer")
+
+    rev_model = reviewer_cfg["model_id"]
+
+    # Planner: frontier reasoning model distinct from reviewer (agy > claude > pi > placeholder).
+    if agy_bin and reviewer_cli != "agy":
+        p_model = agy_model if agy_model != rev_model else "Gemini 4 Neon (High)"
+        planner_cfg = {
+            "model_id": p_model,
+            "argv": [agy_bin, "--output-format", "json", "--mode", "auto", "--model", p_model, "--dangerously-skip-permissions", "-p", "{prompt}"],
+            "prompt_via": "arg",
             "timeout_s": 900,
         }
-    elif claude_bin:
+    elif claude_bin and reviewer_cli != "claude":
         planner_cfg = {
             "model_id": "opus",
             "argv": [claude_bin, "-p", "--output-format", "json", "--model", "opus", "--permission-mode", "acceptEdits", "{prompt}"],
             "prompt_via": "arg",
             "timeout_s": 900,
         }
+    elif pi_bin:
+        p_ph = "<planner-frontier-model>"
+        planner_cfg = {
+            "model_id": p_ph,
+            "argv": [pi_bin, "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", p_ph, "--", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 900,
+        }
+        needs_edit.append("planner")
     else:
         planner_cfg = {
             "model_id": "planner-frontier-a",
@@ -3384,12 +3463,28 @@ def cmd_init_config(args):
             "prompt_via": "arg",
             "timeout_s": 900,
         }
+        needs_edit.append("planner")
 
-    if pi_bin:
-        pi_model = _read_local_json_field("~/.pi/agent/settings.json", "defaultModel", "group/pi-main")
+    # Implementer: cheapest capable coding model distinct from reviewer (pi > claude sonnet > agy > placeholder).
+    if pi_bin and pi_model != rev_model:
         impl_cfg = {
             "model_id": pi_model,
             "argv": [pi_bin, "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", pi_model, "--", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 1800,
+        }
+    elif claude_bin and reviewer_cli != "claude":
+        impl_cfg = {
+            "model_id": "sonnet",
+            "argv": [claude_bin, "-p", "--output-format", "json", "--model", "sonnet", "--permission-mode", "acceptEdits", "{prompt}"],
+            "prompt_via": "arg",
+            "timeout_s": 1800,
+        }
+    elif agy_bin and reviewer_cli != "agy":
+        i_model = "Orchestrator (Neon)" if "Orchestrator (Neon)" != rev_model else agy_model
+        impl_cfg = {
+            "model_id": i_model,
+            "argv": [agy_bin, "--output-format", "json", "--mode", "auto", "--model", i_model, "--dangerously-skip-permissions", "-p", "{prompt}"],
             "prompt_via": "arg",
             "timeout_s": 1800,
         }
@@ -3400,14 +3495,7 @@ def cmd_init_config(args):
             "prompt_via": "arg",
             "timeout_s": 1800,
         }
-
-    rev_model = "gpt-6.2-astra"
-    reviewer_cfg = {
-        "model_id": rev_model,
-        "argv": [codex_bin, "exec", "--json", "-s", "read-only", "-m", rev_model, "-"],
-        "prompt_via": "stdin",
-        "timeout_s": 600,
-    }
+        needs_edit.append("implementer")
 
     cfg = {
         "planner": planner_cfg,
@@ -3422,6 +3510,11 @@ def cmd_init_config(args):
         f"implementer={impl_cfg['model_id']}({impl_cfg['argv'][0]}) "
         f"reviewer={reviewer_cfg['model_id']}({reviewer_cfg['argv'][0]})"
     )
+    if needs_edit:
+        print(
+            f"NEEDS_EDIT roles={','.join(needs_edit)} — "
+            f"replace <...> placeholders in {out_path} before running pipe (see docs/QUICKSTART.md §3.1)"
+        )
     return 0
 
 

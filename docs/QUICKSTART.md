@@ -4,17 +4,21 @@
 
 ---
 
-## 0. 30 秒选型：`pipe` 还是 `plite`？
+## 0. 30 秒选型：绝大多数任务默认 `pipe`，低风险单卡可选 `plite`
 
-| 维度 | `pipe`（3-Agent 4-Step） | `plite`（2-Agent 3-Step 轻量伴侣） |
+> **默认主流程**：绝大多数开发任务都应该走 **`pipe`（3-Agent 4-Step）**——1 个前沿模型出方案、1 个最便宜够用的模型写代码、1 个最稳的独立模型同时审方案和审代码，三者优先来自不同厂家。
+> - **自动连续运转**：启动后 3 个 Agent 全自动跑完 4 步闭环（方案通过后释放 Planner，Phase II 0 planner token 自动循环执行与评审），**直到 `ACCEPT` 停下等人工最终验收并合入主分支**。
+> - **防无限烧 token 熔断**：方案评审或代码评审任一阶段**连续打回 3 次**，立刻停机（`exit 2`）等人介入。
+
+| 维度 | `pipe`（3-Agent 4-Step，**默认主力**） | `plite`（2-Agent 3-Step，**可选轻量伴侣**） |
 |---|---|---|
-| 适用任务 | 中/高风险、多文件、新接口/schema、需独立评审方案 | 低风险单卡（小 bugfix / 小功能 / 局部重构），0 HARD 且 ≤1 SOFT |
+| 适用任务 | 绝大多数功能、重构、跨文件、接口/schema、需独立方案评审 | 仅限严格低风险单卡（小 bugfix / 局部改动），0 HARD 且 ≤1 SOFT |
 | 核心流程 | `plan ↔ plan-review` →（0 planner token）`impl ↔ verify ↔ review` | `worker → 外部 verify → 独立 reviewer` |
 | 支持的 CLI / 模型 | **任意 CLI + 任意模型**（`runners.json` 自定义 `argv`） | 内置 `agy` / `claude` / `codex`（支持任意底层模型家族，见 §4） |
-| 遇阻自动升档 | `runners.json` 可选配置 `implementer_escalated` | `--escalate-worker-model`（及可选 `--escalate-worker`） |
-| 合并红线 | 永不自动合并；`ACCEPT` 后由人工 GO-gate 确认 | 永不自动合并；`APPROVED` 后由人工审查合并并 `mark` |
+| 熔断与升档 | 任一评审连续打回 3 次自动停机；可选 `implementer_escalated` 遇阻升档 | 达轮次上限停机；可选 `--escalate-worker-model` 遇阻升档 |
+| 合并红线 | 永不自动合并；`ACCEPT` 后由人工终验并走 GO-gate 合并 | 永不自动合并；`APPROVED` 后由人工审查合并并 `mark` |
 
-> **选型铁律**：本机只有 `pi` / `opencode` / 其他自定义 CLI、或任务命中任一高风险项（接口/schema 变更、资金/权限、跨仓、模糊验收）⇒ **直接用 `pipe`**。
+> **选型铁律**：不确定风险等级、本机只有 `pi` / `opencode` / 其他自定义 CLI、或任务命中任一高风险项（接口/schema 变更、资金/权限、跨仓、模糊验收）⇒ **直接用 `pipe`**。
 
 ---
 
@@ -30,12 +34,12 @@
     [ -e ~/.agents/skills/$n ] || [ -L ~/.agents/skills/$n ] || ln -s ../pipeline/skills/$n ~/.agents/skills/$n
   done
   for d in ~/.agents/pipeline/skills/*/; do [ -f "${d}SKILL.md" ] || continue; n=$(basename "$d")
-    [ -d ~/.claude ] && mkdir -p ~/.claude/skills && { [ -e ~/.claude/skills/$n ] || ln -s ../../.agents/skills/$n ~/.claude/skills/$n; }
-    [ -d ~/.codex ]  && mkdir -p ~/.codex/skills  && { [ -e ~/.codex/skills/$n ]  || ln -s ~/.agents/skills/$n ~/.codex/skills/$n; }
+    [ -d ~/.claude ] && mkdir -p ~/.claude/skills && { [ -e ~/.claude/skills/$n ] || [ -L ~/.claude/skills/$n ] || ln -s ../../.agents/skills/$n ~/.claude/skills/$n; }
+    [ -d ~/.codex ]  && mkdir -p ~/.codex/skills  && { [ -e ~/.codex/skills/$n ]  || [ -L ~/.codex/skills/$n ]  || ln -s ~/.agents/skills/$n ~/.codex/skills/$n; }
   done
   if [ -d ~/.pi/agent ]; then mkdir -p ~/.pi/agent/skills
     for n in pipe pipeline-impl pipeline-preflight; do
-      [ -e ~/.pi/agent/skills/$n ] || ln -s ../../../.agents/skills/$n ~/.pi/agent/skills/$n
+      [ -e ~/.pi/agent/skills/$n ] || [ -L ~/.pi/agent/skills/$n ] || ln -s ../../../.agents/skills/$n ~/.pi/agent/skills/$n
     done
   fi
   echo "pipe install OK" )
@@ -51,13 +55,15 @@
   [ -d "$PLITE_REPO" ] || git clone -b exp/plite https://github.com/jackypanster/pipeline.git "$PLITE_REPO"
   SRC="$PLITE_REPO/experiments/plite-skill"
   mkdir -p ~/.agents/skills ~/.local/bin
-  [ -e ~/.agents/skills/plite ] || ln -s "$SRC" ~/.agents/skills/plite
-  [ -e ~/.local/bin/plite ]     || ln -s "$SRC/scripts/plite.py" ~/.local/bin/plite
-  [ -d ~/.claude ]   && mkdir -p ~/.claude/skills   && { [ -e ~/.claude/skills/plite ]   || ln -s ../../.agents/skills/plite ~/.claude/skills/plite; }
-  [ -d ~/.codex ]    && mkdir -p ~/.codex/skills    && { [ -e ~/.codex/skills/plite ]    || ln -s ~/.agents/skills/plite ~/.codex/skills/plite; }
-  [ -d ~/.pi/agent ] && mkdir -p ~/.pi/agent/skills && { [ -e ~/.pi/agent/skills/plite ] || ln -s ../../../.agents/skills/plite ~/.pi/agent/skills/plite; }
+  [ -e ~/.agents/skills/plite ] || [ -L ~/.agents/skills/plite ] || ln -s "$SRC" ~/.agents/skills/plite
+  [ -e ~/.local/bin/plite ]     || [ -L ~/.local/bin/plite ]     || ln -s "$SRC/scripts/plite.py" ~/.local/bin/plite
+  [ -d ~/.claude ]   && mkdir -p ~/.claude/skills   && { [ -e ~/.claude/skills/plite ]   || [ -L ~/.claude/skills/plite ]   || ln -s ../../.agents/skills/plite ~/.claude/skills/plite; }
+  [ -d ~/.codex ]    && mkdir -p ~/.codex/skills    && { [ -e ~/.codex/skills/plite ]    || [ -L ~/.codex/skills/plite ]    || ln -s ~/.agents/skills/plite ~/.codex/skills/plite; }
+  [ -d ~/.pi/agent ] && mkdir -p ~/.pi/agent/skills && { [ -e ~/.pi/agent/skills/plite ] || [ -L ~/.pi/agent/skills/plite ] || ln -s ../../../.agents/skills/plite ~/.pi/agent/skills/plite; }
   echo "plite install OK" )
 ```
+
+日后升级 `plite`：`git -C ~/workspace/pipeline-plite pull --ff-only`。若新机器 shell 未将 `~/.local/bin` 加入 `$PATH`，可执行 `export PATH="$HOME/.local/bin:$PATH"`，或直接用 `python3 ~/.agents/skills/plite/scripts/plite.py ...` 调用。
 
 ### 1.3 盘点本机可用 CLI 与模型（新机器必做）
 
@@ -70,63 +76,61 @@ cat ~/.pi/agent/settings.json 2>/dev/null || true
 
 ---
 
-## 2. 任意模型选配规则（Grok / DeepSeek / Gemini / GPT / GLM / Qwen / Claude）
+## 2. 三厂家分工与跨机器选配原则
+
+**核心分工（优先 3 个角色来自 3 个不同厂家，按每台机器实际拥有的 CLI/模型灵活搭配）**：
+1. **`planner`（出方案）**：选本机**最前沿的推理模型**（如 Gemini 4 / Claude 5.5 / Fable 5.2）。只在 Phase I 消耗一次 token，方案通过即退场。
+2. **`implementer`（写代码执行）**：选本机**最便宜且够用的主力编码模型**（如 DeepSeek V4 / Qwen / GLM）；如遇打回或 verify 失败，可按需配 `implementer_escalated` 自动升档。
+3. **`reviewer`（审方案 + 审代码）**：选本机**最稳的独立评审模型**（如 GPT 6.2）。
 
 **唯一不可妥协的铁律：评审者不能审自己写过的方案或代码。**
 - `pipe` 强制校验：`reviewer.model_id` 必须不同于 `planner`、`implementer`、`implementer_escalated` 以及本 feature 历史上所有参与过的贡献模型（跨 `resume` / 跨机器克隆均生效）。
 - `plite` 强制校验：`reviewer` 的**模型家族**必须不同于 `worker`、`escalated_worker` 以及历史上所有 `contributing_families`。
-- **强烈建议不同厂商家族交叉**（如 Google ↔ OpenAI、DeepSeek ↔ Grok、GLM/Qwen ↔ OpenAI/Anthropic），避开同家族盲区。
 
 ### 按本机资源速配参考
 
-| 本机主要额度 | `planner`（强推理） | `implementer`（R1 省钱/快） | `implementer_escalated`（遇阻升档） | `reviewer`（独立强审） |
+| 本机主要额度 | `planner`（最前沿出方案） | `implementer`（最便宜写代码） | `reviewer`（最稳独立评审） | `implementer_escalated`（可选遇阻升档） |
 |---|---|---|---|---|
-| AGY + Codex + Pi（零 Claude） | `agy` `Gemini 4 Neon (High)` | `pi` `group/pi-main` | `agy` `Orchestrator (Neon)` | `codex` `gpt-6.2-astra` |
-| DeepSeek + Grok（经 `pi`/网关） | `pi` `deepseek/deepseek-reasoner` | `pi` `deepseek/deepseek-chat` | `pi` `deepseek/deepseek-reasoner` | `pi` `xai/grok-4` |
-| 国产多模型（GLM + Qwen + DeepSeek） | `pi` `zhipu/glm-4.7` | `pi` `qwen/qwen3-coder` | `pi` `zhipu/glm-4.7` | `pi` `deepseek/deepseek-reasoner` |
-| Claude + Codex | `claude` `opus` | `claude` `sonnet` | `claude` `opus` | `codex` `gpt-6.2-astra` |
+| 三厂家主力（推荐） | `agy` `Gemini 4 Neon (High)` 或 `claude` `claude-5.5` / `fable-5.2` | `pi` `deepseek/deepseek-v4` | `codex` `gpt-6.2-astra` | `agy` `Orchestrator (Neon)` |
+| AGY + Codex + Pi（零 Claude） | `agy` `Gemini 4 Neon (High)` | `pi` `group/pi-main` | `codex` `gpt-6.2-astra` | `agy` `Orchestrator (Neon)` |
+| Claude + Codex（无 Pi） | `claude` `opus` | `claude` `sonnet` | `codex` `gpt-6.2-astra` | `claude` `opus` |
+| 全 Pi 多厂家网关 | `pi` `google/gemini-4` 或 `anthropic/claude-5.5` | `pi` `deepseek/deepseek-v4` | `pi` `openai/gpt-6.2` 或 `xai/grok-4` | `pi` `zhipu/glm-4.7` |
 
-> **关键防自审提醒**：`planner`、`implementer`、`implementer_escalated` 可以共享/梯次搭配，但 **`reviewer` 必须独占独立模型（且强烈建议独立厂商家族）**；绝不能让 `grok-4` 既当 `planner` 又当 `reviewer`。
+> **关键防自审提醒**：`planner`、`implementer`、`implementer_escalated` 可按额度灵活搭配，但 **`reviewer` 必须独占独立模型（且强烈建议独立厂家）**；绝不能让同一模型既出方案/写代码又当评审。
 
 ---
 
 ## 3. `pipe` 快速上手
 
-### 3.1 配置本机 `~/.config/pipeline/runners.json`（严禁提交到 Git）
+### 3.1 首次配置本机 `~/.config/pipeline/runners.json`（严禁提交到 Git）
 
-可先自动探测生成模板，再按本机真实 CLI/模型修改：
+**第一步：先跑自动探测，一键生成最简 3-Agent 基础配置**（自动读取本机 `agy` / `claude` / `pi` / `codex` 及 `~/.codex/config.toml`、`~/.pi/agent/settings.json` 中的模型；如果本机 CLI 不足 3 个，会明确打印 `NEEDS_EDIT` 提示你只需改哪几行）：
 
 ```bash
 RUNNER=~/.agents/skills/pipeline-coordinate/scripts/run-loop.py
 python3 "$RUNNER" init-config
 ```
 
-**通用 JSON 结构（任意 CLI 均可接入）**：
+**最简 3-Agent 基础模板（只需 3 块：`planner` / `implementer` / `reviewer`，首次使用无需写其他字段）**：
 
 ```json
 {
   "planner": {
-    "model_id": "deepseek/deepseek-reasoner",
-    "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "deepseek/deepseek-reasoner", "--", "{prompt}"],
+    "model_id": "Gemini 4 Neon (High)",
+    "argv": ["agy", "--output-format", "json", "--mode", "auto", "--model", "Gemini 4 Neon (High)", "--dangerously-skip-permissions", "-p", "{prompt}"],
     "prompt_via": "arg",
     "timeout_s": 900
   },
   "implementer": {
-    "model_id": "qwen/qwen3-coder",
-    "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "qwen/qwen3-coder", "--", "{prompt}"],
-    "prompt_via": "arg",
-    "timeout_s": 1800
-  },
-  "implementer_escalated": {
-    "model_id": "zhipu/glm-4.7",
-    "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "zhipu/glm-4.7", "--", "{prompt}"],
+    "model_id": "deepseek/deepseek-v4",
+    "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "deepseek/deepseek-v4", "--", "{prompt}"],
     "prompt_via": "arg",
     "timeout_s": 1800
   },
   "reviewer": {
-    "model_id": "xai/grok-4",
-    "argv": ["pi", "-p", "--no-session", "--no-mcp", "--mode", "json", "--model", "xai/grok-4", "--", "{prompt}"],
-    "prompt_via": "arg",
+    "model_id": "gpt-6.2-astra",
+    "argv": ["codex", "exec", "--json", "-s", "read-only", "-m", "gpt-6.2-astra", "-"],
+    "prompt_via": "stdin",
     "timeout_s": 600
   }
 }
@@ -135,8 +139,8 @@ python3 "$RUNNER" init-config
 配置要点：
 1. **`argv` 必须显式绑定模型参数**（`--model` / `-m`），且不含 shell 语法（直接 JSON 字符串数组，不用 `shell=True`）。
 2. **传参方式**：支持 `prompt_via: "arg"`（在 `argv` 中放 `{prompt}` 或 `{prompt_file}`）或 `prompt_via: "stdin"`（如 `codex exec --json -s read-only -m <model> -`）。
-3. **可选 `implementer_escalated`**：省略即禁用（切勿填 `null`）。配置后，R1 始终用轻量的 `implementer`，仅在 **Step 4 打回**或**确定性 `verify` 失败**时自动切换至 `implementer_escalated`。
-4. **真实 token 遥测**：`codex --json`、`claude --output-format json`、`agy --output-format json`、`pi --mode json` 会自动解析真实 token/cost；其他纯文本 CLI 也能正常运行（仅 `usage` 记为 `null`）。更多预设见 [runners.example.json](../skills/pipe/runners.example.json)。
+3. **进阶可选 `implementer_escalated`**：首次使用可完全省略。需要「平时用最便宜模型、仅在 **Step 4 打回**或 **`verify` 失败**时自动切更强模型」时，再按 [runners.example.json](../skills/pipe/runners.example.json) 补一个 `implementer_escalated` 块（切勿填 `null`）。
+4. **真实 token 遥测**：`codex --json`、`claude --output-format json`、`agy --output-format json`、`pi --mode json` 会自动解析真实 token/cost；其他纯文本 CLI 也能正常运行（仅 `usage` 记为 `null`）。更多跨 CLI 预设见 [runners.example.json](../skills/pipe/runners.example.json)。
 
 ### 3.2 目标仓库首次接入（仅需一次）
 
@@ -146,6 +150,8 @@ mkdir -p .pipeline
 [ -e .pipeline/roles.yaml ] || cp ~/.agents/pipeline/roles.yaml .pipeline/roles.yaml
 # 把 .pipeline/roles.yaml 里的 <autonomous-coding-skill> 替换为本机实际技能名后 commit
 ```
+
+> **依赖说明**：无头 `pipe`（`run-loop.py`）本身不依赖外部委托 skill；但跑到 `ACCEPT` 后若使用交互式 `pipeline-review` 走 GO-gate 合并（或人工中转各阶段），`pipeline-preflight` 会校验 `.pipeline/roles.yaml` 及对应委托 skill（`think`、`check`、`hunt`、`grill-me`，见 [README.md](../README.md#dependencies)）已安装。
 
 ### 3.3 日常 5 条命令
 
@@ -185,6 +191,8 @@ python3 "$RUNNER" stop --repo /path/to/repo --feature my-feat
 如果通过代理网关使用了**无法从名字自动识别的模型别名**（如 `kimi-k2`、`internal-coder-v2`），显式传入 `--worker-family` / `--reviewer-family` / `--escalate-worker-family` 即可。
 
 ### 4.2 日常 4 条命令
+
+> 若 `plite` 未在 `$PATH` 中，把下面命令开头的 `plite` 替换为 `python3 ~/.agents/skills/plite/scripts/plite.py` 即可。
 
 ```bash
 # 1. 启动低风险任务（含遇阻自动升档示例）
