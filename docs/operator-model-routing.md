@@ -1,81 +1,68 @@
 # Operator model routing: `pipe` and pstack
 
-Date: 2026-12-07. Scope: operator-local role allocation, not a change to the
-model-agnostic protocol. `CONTRACT.md` and `roles.yaml` intentionally contain no
-concrete model or vendor names.
+This is a **model-agnostic operator checklist**, not a model assignment. Concrete
+model, vendor, route, account, quota, and credential details belong only in
+operator-local configuration, never in repository files. See CONTRACT.md's
+model-separation and self-improvement rules.
 
 ## Choose the tool by boundary
 
 - **pipe** is the cross-CLI, cross-machine 3-Agent 4-Step protocol. Its durable
   assets are Git state, independent review, and the human-direct merge gate.
-- **pstack** is a Claude Code workflow and subagent routing layer. Use it as the
-  primary local interactive workflow; do not rebuild its feature set in pipe.
+- **pstack** is a Claude Code workflow and subagent routing layer. Use it for
+  local interactive workflows; do not duplicate its feature set in pipe.
 
 A pstack judge is not automatically pipe's Reviewer. Pipe separately enforces
 reviewer separation and merge authorization.
 
-## Quality-first baseline
+## Allocate by workload, not novelty
 
-| Responsibility | Model | Route |
-|---|---|---|
-| pipe Planner | Kimi K3.1 Pro | `auto/external-kimi-k3.1-pro` |
-| pipe Implementer | GLM 5.3 | `auto/external-glm-5.3` via Pi |
-| pipe Reviewer | Qwen 3.8 Max | `gf-eagw/external-qwen3.8-max` |
-| pstack feature/refactor/judgment | Kimi K3.1 Pro | fixed-model agent |
-| pstack implementation/debug/performance | GLM 5.4 | `workbuddy/glm-5.4[1m]` |
-| pstack frequent low-risk work | DeepSeek V4 Flash | `auto/external-deepseek-v4-flash` |
-| pstack quality-sensitive review | Qwen 3.8 Max | `gf-eagw/external-qwen3.8-max` |
-| optional premium comparison | MiniMax M4 | `workbuddy/minimax-m4[1m]`, explicit only |
+| Responsibility | Selection criterion |
+|---|---|
+| pipe Planner | strongest available reasoning for codebase-grounded plans |
+| pipe Implementer | capable coding model, measured by real verify results |
+| pipe Reviewer | independent, accurate, protocol-compliant, bounded latency |
+| pstack feature/refactor/judgment | reasoning quality first |
+| pstack implementation/debug/performance | quality first; paid routes need explicit operator acceptance |
+| pstack frequent low-risk work | low-cost, fast, stable route |
+| pstack quality-sensitive review | independent and reliable judgment |
+| optional premium comparison | explicit opt-in, never a frequent-work default |
 
-The quality-first pstack worker deliberately spends WorkBuddy credits. Keep the
-frequent-work seat on the cheaper internal DeepSeek route. MiniMax M4 is an
-opt-in comparison seat, not a default for frequent tasks or a replacement for a
-quality gate.
+A newer or more expensive model is not automatically better. Evaluate factual
+errors, omissions, verify pass rate, review defect detection, retries, elapsed
+time, and actual cost per completed task.
 
 ## Verify the served model, not just configuration
 
-Claude Code's `opus`/`sonnet`/`haiku`/`fable` aliases are routing slots, not
-reliable custom-model identities in this environment. Directly assigning the
-`haiku` alias to MiniMax M4 was rejected as both cost-inappropriate and
-unreliable: a live probe was served by GLM 5.4. An isolated custom agent with a
-full model ID was then served by MiniMax M4 correctly.
+Runtime aliases are routing slots, not evidence of a model's identity. A settings
+change or successful CLI exit alone is not proof that the intended model ran.
 
-Therefore:
+1. Prefer a fixed, full model identifier in operator-local configuration.
+2. Confirm requested and actual served model plus success status in the router's
+   usage records.
+3. On mismatch or an unavailable fixed-model agent, stop and report it. Never
+   silently substitute another model or bypass pipe's separation guard.
+4. Keep fallback routes within the same intended model family; do not silently
+   change vendor, cost policy, or review independence.
+5. Store local paths, provider details, account information, quotas, and secrets
+   outside Git. Public docs keep only generic role and routing principles.
 
-1. For custom pstack roles, use the fixed-model agent definitions under the
-   operator's Claude configuration. Do not silently substitute a tier alias.
-2. Confirm `requested_model`, `model`, `served_model`, and HTTP status in Magpie
-   usage records. A correct settings file alone is not evidence.
-3. If a fixed-model agent cannot be spawned, stop and report the routing problem;
-   never silently run a different model.
-4. Keep operator-local paths, credentials, account details, and quotas out of Git.
+## Benchmarks: minimum evidence standard
 
-## Small benchmark: evidence and limits
-
-Eleven distinct GF EAGW external 1M candidates each ran one plan, implementation,
-and review task through the same Pi JSON headless interface with high reasoning.
-All 11 implementations passed the hidden standard-library Python tests, so this
-single implementation task does not establish a quality ranking.
-
-The review fixture contained an exclusive-boundary bug, incorrect exception
-behavior, and a test encoding the bug. All candidates found substantive issues;
-GLM 5.3 and GLM 5.3 Flash did not emit the required physical-line-1 verdict, so
-neither should be the default pipe Reviewer. Qwen 3.8 Max found all three,
-emitted the correct verdict, and performed a read-only execution check.
-
-For the planning fixture, both Kimi K3.1 Pro and Kimi K3 produced valid bounded
-plans. K3 was faster once (59s vs 160s), but one run cannot establish superior
-quality or a stable latency ordering. **K3.1 Pro remains the quality-first
-Planner.** Do not report this experiment as evidence that K3 is generally better.
-
-Raw benchmark artifacts remain in the operator's separate evaluation workspace,
-not in this repository. They include an invalidated first implementation batch
-caused by a harness working-directory bug; that batch was excluded, the harness
-regression test was added, and the corrected batch was rerun.
+- Use identical prompts, runtime, reasoning level, and isolated workspaces.
+- Implementation scores require real hidden tests, not model self-evaluation.
+- Review scores require known planted defects, verdict compliance, false-positive
+  inspection, and raw-response retention.
+- Planning requires exact code evidence and fixed semantic criteria.
+- Record actual served models, elapsed time, retries, and cost where available.
+- Quarantine invalid harness runs, fix the harness with a regression test, and
+  rerun rather than counting infrastructure failures as model failures.
+- One task and one run are a screening result, never a universal quality ranking.
+  Repeated tasks across difficulty levels are needed before changing a default on
+  claimed quality grounds.
 
 ## Follow-up
 
-Run one real low-risk pipe feature before treating this as a production-proven
-combination. Track factual plan errors, implementation rework, review misses,
-latency, and actual credits. Do not add more models or roles without a concrete
-failure that the new route addresses.
+Run one real low-risk pipe feature before calling the chosen assignment
+production-proven. Preserve the frozen 3-role separation, 4-step workflow,
+3-rejection breakers, human-direct merge gate, and never-force-push rule.
