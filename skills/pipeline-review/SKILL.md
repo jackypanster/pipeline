@@ -45,9 +45,8 @@ state** — run **meta-PR mode ONLY** (skip feature steps 0–6):
    - **Semantic review:** real bugs, edge cases, regressions, security/rollback boundaries.
    - **Patch-bloat escalation:** when `review_rejects >= 1` and consecutive rounds layer patches onto the same function/module or hit a `plan.md` `## Re-plan / Escalate Triggers` stop condition, prefer `REJECT | CAUSE: plan_design` (short-circuit) instead of looping `impl_bug`.
    - **Realism boundary:** blocking findings MUST cite a real reproducible failure on the target runtime or a contract/invariant violation; do NOT block solely on synthetic impossible runtime event permutations.
-4. **Strict binary verdict — line 1 MUST match:**
-   `VERDICT: <ACCEPT|REJECT> | CAUSE: <none|impl_bug|weak_test|scope|plan_fact|plan_design|env>`
-   (`ACCEPT` pairs only with `CAUSE: none`; no `ACCEPT WITH NITS` on code). Write `.pipeline/<feature>/reviews/code-review-NN.md`.
+4. **Strict binary verdict — physical line 1 MUST match CONTRACT.md §Structured verdict grammar (physical line 1).**
+   Step 4 is strictly binary (`ACCEPT` pairs only with `CAUSE: none`; no `ACCEPT WITH NITS` on code). Write `.pipeline/<feature>/reviews/code-review-NN.md`.
 5. **Atomic trunk outcome (ONE commit on trunk: `code-review-NN.md` + `current.json` + `journal.md`):**
    - **`ACCEPT`:** set `current.json.stage = "review"`, append `review→review · completed` whose first line after `>>> NEXT` is exactly `Await human-direct merge confirmation in this reviewer session.`, commit, push, then arm the GO-gate (step 6) and STOP.
    - **`REJECT` with `CAUSE: plan_fact | plan_design | env` (short-circuit):** set `current.json.stage = "blocked"`, append `review→human · blocked` (plan/env defect — do NOT loop Step 3). Patch-bloat / `plan.md` Re-plan Trigger escalations with `review_rejects >= 1` route here as `plan_design`, never looping `impl_bug`, when consecutive patches target the same function/module or a Re-plan Trigger is hit; a trigger-only escalation needs no repeated patches. Commit, push, STOP.

@@ -1,0 +1,6 @@
+{
+  // Globs for `npx markdownlint-cli2`. Rule toggles stay in .markdownlint.jsonc.
+  // Fixtures are past mistakes the gate must reject; they are not docs to lint.
+  "globs": ["**/*.md"],
+  "ignores": ["scripts/fixtures/**"]
+}

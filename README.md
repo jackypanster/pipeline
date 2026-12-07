@@ -5,8 +5,8 @@ Git + Markdown state bus (`.pipeline/`). Any Git repository and any AI coding ag
 minutes.
 
 Read [docs/QUICKSTART.md](docs/QUICKSTART.md) for the concise cross-machine `pipe` & `plite`
-onboarding handbook (including arbitrary models like Grok / DeepSeek / GLM / Qwen / Gemini / GPT),
-[CONTRACT.md](CONTRACT.md) for the normative protocol, and [DESIGN.md](DESIGN.md) for the rationale.
+onboarding handbook, [CONTRACT.md](CONTRACT.md) for the normative protocol, and
+[DESIGN.md](DESIGN.md) for the rationale.
 
 ## How It Works (3 Roles, 4 Steps, 2 Phases)
 
@@ -30,10 +30,9 @@ Phase II (0 Planner tokens — human-relayed, headless run-loop.py, or multica/h
      └─ 3rd REJECT (>= 3)         ─▶ STOP for human
 ```
 
-Any model family can fill any role (e.g. Gemini / Claude / Kimi as `planner`; GPT / GLM / Claude as
-`reviewer`; Pi / Codex / Claude / OpenCode as `implementer`) as long as **`reviewer` is distinct
-from both `planner` and `implementer`**. Concrete model names live ONLY in operator-local config,
-never in repository files.
+Any model family can fill any role as long as **`reviewer` is distinct from both `planner` and
+`implementer`**. Concrete model ids live only in operator-local config
+(`~/.config/pipeline/runners.json`), never in repository files.
 
 ## Quick Start (Any Machine, Any Repo, Any Agent)
 

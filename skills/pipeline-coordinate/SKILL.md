@@ -35,14 +35,7 @@ python3 <skill-base-dir>/scripts/run-loop.py status|logs|resume|stop --repo <rep
 python3 <skill-base-dir>/scripts/run-loop.py review-plan|approve-plan|phase2 --repo <repo> [--config ~/.config/pipeline/runners.json] [--push]
 ```
 
-| exit | meaning | next action |
-|---|---|---|
-| `0` | `review-plan`: passed; `approve-plan`: resumed; `phase2`: headless `ACCEPT` (NOT merged) | `review-plan`/`approve-plan` → `phase2`; `phase2` → interactive `pipeline-review` GO-gate |
-| `2` | Breaker hit (`plan_rejects >= 3`, `review_rejects >= 3`, or verify/forbid-paths retry cap) | Human intervention / `pipeline-hunt` |
-| `3` | Escalation (`CAUSE: plan_fact \| plan_design \| env`) or `pause_after_plan` | Human/Planner fixes plan or env (or `approve-plan`) |
-| `4` | Fail-closed error (impl crash/timeout, model collision, dirty trunk, stale plan, malformed verdict, lock busy) | Inspect stderr + git state |
-| `10` | `review-plan` rejected (`plan_rejects < 3`) | Planner revises `plan.md` and re-runs Step 2 |
-| `64` | Usage or invalid `runners.json` | Fix CLI args or config |
+Exit codes are the `Frozen exit codes` block in `scripts/run-loop.py`. Cite that block; do not copy it here.
 
 ## Transport 2 & 3: `multica` issues or `herdr` panes
 
