@@ -7,6 +7,21 @@ skill — the 3-agent 4-step workflow, the shim loop, the state machine, the `.p
 the per-stage write-sets. Read it before changing anything under `skills/`. [DESIGN.md](DESIGN.md)
 carries the rationale.
 
+## Use `pipe` in a target project
+
+For substantial software development, use the globally installed `pipe` skill: it runs the 3-Agent
+4-Step workflow (`plan → plan-review → impl → review`) with one model planning, an independent
+model reviewing, and a separate coding CLI implementing. Read [docs/QUICKSTART.md](docs/QUICKSTART.md)
+§3 for exact commands. Install once per machine with `pipeline-install`; models and CLIs belong only
+in the operator-local `~/.config/pipeline/runners.json`, never in Git. For each target repository,
+ensure `.pipeline/roles.yaml` exists (copy [roles.yaml](roles.yaml) only if absent and replace its
+`<autonomous-coding-skill>` placeholder with an installed skill), keep the trunk clean, then invoke
+`pipe` with the absolute repository path, a feature slug, and clear requirements and acceptance
+criteria. The runner records plans and reviews on the trunk and writes product code and tests on an
+isolated `feat/<feature>` worktree. Use `status` / `logs` to monitor, `resume` only after resolving
+a stop, and never bypass the three-rejection breaker. `ACCEPT` is not a merge: only an interactive
+`pipeline-review` may merge after direct human confirmation against the pinned 40-hex SHA.
+
 ## Agent skills
 
 Config consumed by the `mattpocock/skills` engineering commands that read the issue tracker:
