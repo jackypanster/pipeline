@@ -19,8 +19,10 @@ ensure `.pipeline/roles.yaml` exists (copy [roles.yaml](roles.yaml) only if abse
 `pipe` with the absolute repository path, a feature slug, and clear requirements and acceptance
 criteria. The runner records plans and reviews on the trunk and writes product code and tests on an
 isolated `feat/<feature>` worktree. Use `status` / `logs` to monitor, `resume` only after resolving
-a stop, and never bypass the three-rejection breaker. `ACCEPT` is not a merge: only an interactive
-`pipeline-review` may merge after direct human confirmation against the pinned 40-hex SHA.
+a stop, and never bypass the three-rejection breaker. `ACCEPT` is not a merge: continue in the same
+session with interactive `pipeline-review`, verify reviewer independence and the pinned 40-hex SHA,
+and present the review for human inspection. No new window is needed. Only that reviewer may merge
+after direct human confirmation against the unchanged SHA.
 
 ## Agent skills
 

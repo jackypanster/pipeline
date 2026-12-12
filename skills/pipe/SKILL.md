@@ -37,8 +37,10 @@ Runner path: `RUNNER="<this skill's base dir>/../pipeline-coordinate/scripts/run
      writes code + T1–T10 tests + passes `verify[]` on isolated `feat/<feature>` worktree → Step 4
      (`reviewer`) independently verifies & reviews (auto-loops back to Step 3 on `REJECT < 3`).
    - **Stops ONLY when human action is needed:**
-     - `exit 0` (`status=accept`): code approved — open interactive `pipeline-review` to verify the
-       pinned 40-hex SHA and let the human confirm merge (`go`/`merge`/`confirm`). **Never auto-merge.**
+     - `exit 0` (`status=accept`): in the same session that launched `pipe`, take over with interactive
+       `pipeline-review`. Verify the pinned 40-hex SHA and reviewer independence, present the review
+       and diff for human inspection, then wait for the operator's direct `go`/`merge`/`confirm`.
+       No new window is needed. **Never auto-merge.**
      - `exit 2` (`status=blocked`): 3rd rejection breaker (`>= 3`) or verify/forbid-paths retry cap.
      - `exit 3` (`status=needs_human` / `escalated` / `paused_after_plan`): planner asked
        `NEEDS_HUMAN` questions, Step 4 hit `plan_fact|plan_design|env`, or `pause_after_plan=true`.

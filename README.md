@@ -122,8 +122,8 @@ Paste this block into `<target-repo>/AGENTS.md` (or `CLAUDE.md`) so any cold age
    ```
    *(Single-phase commands `review-plan`, `approve-plan`, and `phase2` remain available when you
    author `plan.md` interactively and only want headless Phase II with 0 planner tokens.)*
-3. The run stops ONLY when human action is required: `ACCEPT` (open interactive `pipeline-review`
-   to confirm the pinned 40-hex SHA and merge via GO-gate), 3rd-rejection breaker (`>= 3`),
+3. The run stops ONLY when human action is required: `ACCEPT` (take over in the same session with
+   interactive `pipeline-review` to confirm the pinned 40-hex SHA and merge via GO-gate), 3rd-rejection breaker (`>= 3`),
    `NEEDS_HUMAN` / `plan_fact` / `plan_design` / `env`, or CLI error.
 
 **Option B — Human-relayed (zero extra setup):** copy the printed `>>> NEXT` handoff block
