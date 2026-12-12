@@ -480,6 +480,28 @@ def _has_usage_metrics(usage):
     return any(usage.get(k) is not None for k in USAGE_FIELDS[:-1])
 
 
+def _parse_minimax_result(obj):
+    if obj.get("type") != "exec.result" or not isinstance(obj.get("status"), str):
+        return None
+    if obj.get("status") != "succeeded":
+        return "", None, f"minimax exec.result status={obj['status']}"
+    text = obj.get("output")
+    if not isinstance(text, str):
+        return None
+    u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    raw_in, cached = _opt_int(u.get("inputTokens")), _opt_int(u.get("cacheReadTokens"))
+    usage = {
+        "input_tokens": raw_in + cached if None not in (raw_in, cached) else None,
+        "cached_input_tokens": cached,
+        "output_tokens": _opt_int(u.get("outputTokens")),
+        "reasoning_tokens": None,
+        "total_tokens": _opt_int(u.get("totalTokens")),
+        "cost_usd": None,
+        "source": "minimax_json",
+    }
+    return text, (usage if _has_usage_metrics(usage) else None), None
+
+
 def _parse_codex_jsonl(events):
     if not events:
         return None
@@ -898,8 +920,12 @@ def _parse_pi_jsonl(events):
             cycle_new, last_msg = [], None
         elif etype == "turn_start":
             turn_open = True
+        elif etype == "message_update":
+            pass
         elif etype == "message_start":
             msg_open = True
+            if isinstance(ev.get("message"), dict) and ev["message"].get("role") == "assistant":
+                last_msg = ev["message"]
         elif etype == "tool_execution_start":
             tid = _ev_str(ev, "toolCallId") or _ev_str(ev, "id")
             if tid:
@@ -989,6 +1015,9 @@ def _parse_cli_output_detail(raw_stdout):
             single = None
 
         if isinstance(single, dict):
+            parsed = _parse_minimax_result(single)
+            if parsed is not None:
+                return parsed
             parsed = _extract_claude_result(single)
             if parsed is not None:
                 return parsed

@@ -3012,6 +3012,82 @@ print("## Assumptions\\n- committed on retry")
               f"cc={r69_cc.returncode}/{r69_cc.stdout!r}/{g69_cc} ac={r69_ac.returncode}/{r69_ac.stdout!r}/{g69_ac} "
               f"pi={r69_pi.returncode}/{r69_pi.stdout!r} empty={r69_empty.returncode}/{r69_empty.stdout!r}")
 
+        # 70. MiniMax Code 0.8.8 exec.result and Pi 1.10 streaming events parse as agent text
+        minimax_msg = "Implemented.\n\n## Assumptions\n- none"
+        minimax_sample = json.dumps({
+            "schemaVersion": 1, "type": "exec.result", "status": "succeeded",
+            "output": minimax_msg,
+            "usage": {"inputTokens": 18907, "outputTokens": 559, "cacheReadTokens": 25636, "totalTokens": 45102},
+            "usageSource": "completed_responses", "usageIncomplete": False,
+        })
+        mm_txt, mm_u = rl_mod.parse_cli_output(minimax_sample)
+        pi_streaming_msg = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"}],
+            "stopReason": "stop",
+            "usage": {"input": 3, "output": 207, "cacheRead": 0, "cacheWrite": 1098, "reasoning": 36, "totalTokens": 1308, "cost": {"total": 0.019284}},
+        }
+        pi_streaming_sample = "\n".join([
+            json.dumps({"type": "session", "version": 3, "id": "pi-1.10"}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "message_start", "message": {"role": "user", "content": "review"}}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}}),
+            json.dumps({"type": "message_start", "message": pi_streaming_msg}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "ACCEPT"}}),
+            json.dumps({"type": "message_end", "message": pi_streaming_msg}),
+            json.dumps({"type": "turn_end", "message": pi_streaming_msg, "toolResults": []}),
+            json.dumps({"type": "agent_end", "messages": [pi_streaming_msg]}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        stream_txt, stream_u = rl_mod.parse_cli_output(pi_streaming_sample)
+        pi_real_sample = "\n".join([
+            json.dumps({"type": "session", "version": 3, "id": "real-pi-1-10", "cwd": "/tmp/repo"}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "turn_start"}),
+            json.dumps({"type": "message_start", "message": {"role": "system", "content": "", "toolsAdded": [{"name": "read", "description": "Read file", "parameters": {"type": "object"}}]}}),
+            json.dumps({"type": "message_end", "message": {"role": "system", "content": ""}}),
+            json.dumps({"type": "message_update", "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"total": 0}}, "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}}),
+            json.dumps({"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending"}}),
+            json.dumps({"type": "message_update", "usage": pi_streaming_msg["usage"], "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "VERDICT: ACCEPT | CAUSE: none"}}),
+            json.dumps({"type": "message_end", "message": pi_streaming_msg}),
+            json.dumps({"type": "turn_end", "message": pi_streaming_msg, "toolResults": []}),
+            json.dumps({"type": "agent_end", "messages": [{"role": "system", "content": ""}, pi_streaming_msg], "willRetry": False}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        real_pi_txt, real_pi_u, real_pi_err = rl_mod._parse_cli_output_detail(pi_real_sample)
+        check("70-minimax-exec-result-and-pi-1-10-streaming-parse",
+              mm_txt == minimax_msg
+              and mm_u == {"input_tokens": 44543, "cached_input_tokens": 25636, "output_tokens": 559, "reasoning_tokens": None, "total_tokens": 45102, "cost_usd": None, "source": "minimax_json"}
+              and stream_txt == "VERDICT: ACCEPT | CAUSE: none"
+              and stream_u == {"input_tokens": 1101, "cached_input_tokens": 0, "output_tokens": 207, "reasoning_tokens": 36, "total_tokens": 1308, "cost_usd": 0.019284, "source": "pi_json"}
+              and real_pi_txt == "VERDICT: ACCEPT | CAUSE: none"
+              and real_pi_u == {"input_tokens": 1101, "cached_input_tokens": 0, "output_tokens": 207, "reasoning_tokens": 36, "total_tokens": 1308, "cost_usd": 0.019284, "source": "pi_json"}
+              and real_pi_err is None,
+              f"minimax={(mm_txt, mm_u)} pi_1_10={(stream_txt, stream_u)} real_pi={(real_pi_txt, real_pi_u, real_pi_err)}")
+
+        # 71. Pi 1.10 thinking-start deltas update an in-flight assistant message
+        pi_inflight = {
+            "role": "assistant", "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"}],
+            "stopReason": "stop",
+            "usage": {"input": 3, "output": 207, "cacheRead": 0, "cacheWrite": 1098, "reasoning": 36, "totalTokens": 1308, "cost": {"total": 0.019284}},
+        }
+        pi_inflight_sample = "\n".join([
+            json.dumps({"type": "session", "version": 3, "id": "pi-inflight"}),
+            json.dumps({"type": "agent_start"}),
+            json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}}),
+            json.dumps({"type": "message_start", "message": pi_inflight}),
+            json.dumps({"type": "message_end", "message": pi_inflight}),
+            json.dumps({"type": "agent_end", "messages": []}),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        inflight_txt, inflight_u, inflight_err = rl_mod._parse_cli_output_detail(pi_inflight_sample)
+        check("71-pi-thinking-start-preserves-inflight-assistant-response",
+              inflight_txt == "VERDICT: ACCEPT | CAUSE: none"
+              and inflight_u == {"input_tokens": 1101, "cached_input_tokens": 0, "output_tokens": 207, "reasoning_tokens": 36, "total_tokens": 1308, "cost_usd": 0.019284, "source": "pi_json"}
+              and inflight_err is None,
+              f"inflight={(inflight_txt, inflight_u, inflight_err)}")
+
     print(f"---\n{passed}/{passed + failed} cases passed ({failed} failed)")
     return 0 if failed == 0 else 1
 
