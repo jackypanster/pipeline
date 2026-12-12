@@ -154,26 +154,27 @@ def _run(*args, env=None):
 def _check_model_bindings(root, git_env, check):
     repo = _mk_fresh_repo(root, "bindings", git_env=git_env)
     config = root / "bindings.json"
-    example = (RUNNER.parents[2] / "pipe" / "runners.example.json").read_text(encoding="utf-8")
-    cfg = json.loads(example)
+    example = RUNNER.parents[2] / "pipe" / "runners.example.json"
+    cfg = json.loads(example.read_text(encoding="utf-8"))
     reviewer = cfg["reviewer"]["model_id"]
     impl = cfg["implementer"]["model_id"]
-    for role, argv, valid in (
-        ("reviewer", ["/opt/bin/codex", "exec", "-m", impl, "-"], False),
-        ("planner", ["agy", "--mode", "auto", "-p", "{prompt}"], False),
-        ("implementer", ["pi", "--", "--model", impl, "{prompt}"], False),
-        ("implementer", ["pi", "--model=" + impl, "{prompt}"], False),
-        ("implementer_escalated", ["claude", "--model=wrong", "-p", "{prompt}"], False),
-        ("reviewer", ["codex", "-m", reviewer, "--model=wrong"], False),
-        ("reviewer", ["codex", "--model"], False),
-        ("reviewer", ["codex", "exec", "-m" + reviewer, "-"], True),
-        ("reviewer", ["codex", "exec", "-m=" + reviewer, "-"], True),
-        ("reviewer", ["codex", "exec", "--model=" + reviewer, "--", "-m"], True),
-        ("reviewer", ["python3", "-m", "custom_runner"], True),
+    for role, model, argv, valid in (
+        ("reviewer", reviewer, ["/opt/bin/codex", "exec", "-m", impl, "-"], False),
+        ("planner", "plan", ["agy", "--mode", "auto", "-p", "{prompt}"], False),
+        ("implementer", impl, ["pi", "--", "--model", impl, "{prompt}"], False),
+        ("implementer", impl, ["pi", "--model=" + impl, "{prompt}"], False),
+        ("implementer_escalated", "strong", ["claude", "--model=wrong", "-p", "{prompt}"], False),
+        ("reviewer", reviewer, ["codex", "-m", reviewer, "--model=wrong"], False),
+        ("reviewer", reviewer, ["codex", "--model"], False),
+        ("reviewer", "{prompt}", ["codex", "-m", "{prompt}"], False),
+        ("reviewer", "x{prompt_file}", ["codex", "-m", "x{prompt_file}"], False),
+        ("reviewer", reviewer, ["codex", "exec", "-m" + reviewer, "-"], True),
+        ("reviewer", reviewer, ["codex", "exec", "-m=" + reviewer, "-"], True),
+        ("reviewer", reviewer, ["codex", "exec", "--model=" + reviewer, "--", "-m"], True),
+        ("reviewer", reviewer, ["python3", "-m", "custom_runner"], True),
     ):
-        cfg = json.loads(example)
-        cfg[role]["argv"] = argv
-        config.write_text(json.dumps(cfg), encoding="utf-8")
+        case = {**cfg, role: dict(cfg[role], model_id=model, argv=argv)}
+        config.write_text(json.dumps(case), encoding="utf-8")
         result = _run("resume", "--background", "--repo", str(repo), "--feature", FEATURE,
                       "--config", str(config), env=git_env)
         if valid:
