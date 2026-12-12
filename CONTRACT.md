@@ -145,7 +145,7 @@ done:   <1-3 lines>
 output: <artifact path(s) or feat/<feature>@<sha40>>
 --- handoff ---
 >>> NEXT
-Run pipeline-<next> on a FRESH session (rebuild state from git + CONTRACT.md).
+Run pipeline-<next> in the session named by its skill handoff (rebuild state from git + CONTRACT.md).
 ...
 <<< END
 ```
@@ -156,7 +156,7 @@ Legal transitions:
 - `plan-review→impl · completed` / `plan-review→plan · failed` / `plan-review→human · blocked`
 - `human→impl · completed` (explicit human approval after `pause_after_plan: true`)
 - `impl→review · completed` / `impl→human · blocked`
-- `review→review · completed` (GO-gate armed or headless SHA-bound handoff) / `review→done · completed`
+- `review→review · completed` (same-session GO-gate armed or headless SHA-bound handoff) / `review→done · completed`
 - `review→impl · failed` / `review→human · blocked`
 - `hunt→plan · completed` / `hunt→impl · completed` / `hunt→human · blocked`
 

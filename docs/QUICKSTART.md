@@ -176,6 +176,8 @@ python3 "$RUNNER" stop --repo /path/to/repo --feature my-feat
 
 退出码速查：`0` = `ACCEPT`（待人工 GO-gate 合并）｜`2` = 3 次打回熔断或重试上限｜`3` = `NEEDS_HUMAN` / `plan_fact` / `plan_design` / `env` 人工介入｜`4` = 模型冲突 / 脏工作区 / CLI 崩溃｜`64` = 配置或参数错误。
 
+`ACCEPT` 后无需新开窗口。启动 `pipe` 的会话直接接管交互式 `pipeline-review`，核对 reviewer 独立性和固定 SHA，展示 Review 与 diff 供人工终验，然后等待下一条直接输入的 `go` / `merge` / `confirm`。身份冲突、SHA 不一致或其他回复都会停止或撤销门禁；后台通知和 Agent 输出不算人工确认。
+
 ---
 
 ## 4. `plite` 快速上手（低风险单卡快跑）

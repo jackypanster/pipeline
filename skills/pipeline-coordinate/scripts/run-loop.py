@@ -2444,14 +2444,15 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             _append_journal(
                 journal_path, "review", "review", "completed", by_tag,
                 f"headless Step 4 ACCEPT on {feat_branch}@{after_sha}", rel_rev,
-                [f"Headless Step 4 ACCEPT for {feat_branch}@{after_sha} ({rel_rev}) — open interactive pipeline-review to verify SHA and arm human-direct GO-gate."],
+                ["Run pipeline-review",
+                 f"Headless Step 4 ACCEPT for {feat_branch}@{after_sha} ({rel_rev}). Take over in this session to verify SHA and arm human-direct GO-gate."],
             )
             trunk_head = _commit_trunk(repo, trunk_head, [rev_file, cur_path, journal_path], f"pipeline({feature}): review ACCEPT @{after_sha[:10]}", do_push, trunk)
             _emit(
                 status="accept", phase="phase2", step="review",
                 branch=feat_branch, head_sha=after_sha, review=rel_rev, worktree=str(wt_dir),
                 review_rejects=review_rejects, exit_code=0,
-                next_action=f"Open interactive pipeline-review to confirm {feat_branch}@{after_sha} and merge via GO-gate.",
+                next_action=f"Take over in this session with interactive pipeline-review for {feat_branch}@{after_sha}. Verify the SHA, present the review for human inspection, and wait for a direct GO-gate reply.",
             )
             print(f"PHASE2 ACCEPT branch={feat_branch} head={after_sha} review={rel_rev} worktree={wt_dir}")
             return 0

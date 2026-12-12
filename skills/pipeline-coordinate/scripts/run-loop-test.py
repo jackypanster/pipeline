@@ -347,7 +347,9 @@ time.sleep(60)
         check("5-phase2-rework-accept-step4-verify-and-reviewed-head",
               r5.returncode == 0 and cur5["review_rejects"] == 1 and cur5["stage"] == "review"
               and vruns5 == 4 and "Reviewed-Head: feat/demo-feat@" in cr5
-              and "Headless Step 4 ACCEPT" in j5 and not merged_on_trunk and "impl round 2" in rep5,
+              and "Headless Step 4 ACCEPT" in j5 and "Take over in this session" in j5
+              and ">>> NEXT\nRun pipeline-review\n" in j5
+              and not merged_on_trunk and "impl round 2" in rep5,
               f"rc={r5.returncode} vruns={vruns5} cur={cur5} cr5={cr5[:120]!r} err={r5.stderr}")
 
         # 6. phase2 3rd rejection hits circuit breaker (exit 2)
