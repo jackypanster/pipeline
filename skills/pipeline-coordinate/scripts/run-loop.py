@@ -300,7 +300,7 @@ def _validate_positive_finite(val, label):
 
 def _validate_model_binding(role_name, model_id, argv):
     cli = Path(argv[0]).name
-    if cli not in ("agy", "claude", "pi", "codex"):
+    if cli not in ("agy", "claude", "pi", "codex", "mcode"):
         return
     bindings = []
     for i, arg in enumerate(argv[1:], 1):
