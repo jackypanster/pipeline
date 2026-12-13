@@ -14,12 +14,7 @@ bash <the stage skill's base dir>/../pipeline-preflight/scripts/preflight.sh \
 The five `k=v` envelope fields are all-or-nothing (human-relay ⇒ omit all five). An argument
 present-but-empty (`feature=`) is an incomplete envelope (STOP).
 
-| exit | prints | the calling stage then |
-|---|---|---|
-| `0` | `PREFLIGHT OK stage=<s>` | steps 1/3/4 (+ guard + plan check) DONE — use its printed lines |
-| `2` | `PREFLIGHT STOP <reason>` (incl. `STALE_DISPATCH …`, `python3-missing`) | STOPs and reports that reason; zero writes |
-| `3` | `PREFLIGHT UNVERIFIED <check>[,<check>]` | everything ELSE passed — does ONLY the named check(s) (`install-check`, `remote-identity`) and STOPs on failure |
-| `64` | usage error on stderr | fixes the invocation |
+Exit codes are the `# Exit codes:` block in `scripts/preflight.sh`. Cite that block; do not copy it here.
 
 Output grammar (stdout, one line per check):
 - `PULL ok head=<sha>` / `PULL fail`

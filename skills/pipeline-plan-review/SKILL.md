@@ -23,10 +23,10 @@ Preserve `control.json`; never modify it.
    - **Evidence spot-check (mandatory):** open the real files in the repo and verify **≥3 citations** from `## Baseline Evidence`. Any fabricated/stale symbol, path, or flag ⇒ `REJECT | CAUSE: plan_fact`.
    - **Spec & testability check:** `## Specifications` has ≤10 atomic items; every `T1–T10` row states observable behavior (not brittle private names) with clear pass/fail criteria; no vague "etc."/"use judgment" gaps that force the implementer to guess.
    - **Verify & safety check:** `verify:` commands are concrete and cover build/lint/tests; `forbid-paths:` protects sensitive/out-of-scope files; security/rollback boundaries match repo rules (`AGENTS.md`).
-4. **Decide verdict — line 1 MUST match the exact machine-parseable header:**
+4. **Decide verdict — physical line 1 MUST match CONTRACT.md §Structured verdict grammar (physical line 1):**
    - `VERDICT: ACCEPT | CAUSE: none` — plan is sound and implementation-ready.
    - `VERDICT: ACCEPT WITH NITS | CAUSE: none` — 1–2 minor doc/wording nits that do NOT affect correctness, scope, or testability; list the nits concisely and **pass straight to Step 3** (do not burn a planner rework round).
-   - `VERDICT: REJECT | CAUSE: <plan_fact|plan_design|scope|env>` — blocking defect(s) with exact `file:line` or spec-item citations and concrete fix requirements.
+   - `VERDICT: REJECT` with a non-`none` cause from that section — blocking defect(s) with exact `file:line` or spec-item citations and concrete fix requirements.
 5. **Write `.pipeline/<feature>/reviews/plan-review-NN.md`** (next sequential `NN`, line 1 = exact `VERDICT: ... | CAUSE: ...` header, followed by verified citations and findings).
 6. **Disposition — ONE atomic trunk commit** (`plan-review-NN.md` + `current.json` + `journal.md`):
    - **`ACCEPT` or `ACCEPT WITH NITS`:** record `current.json.approved_plan_blob` (`git rev-parse HEAD:.pipeline/<feature>/plan.md`):
