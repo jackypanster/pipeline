@@ -298,6 +298,24 @@ def _validate_positive_finite(val, label):
     return float(val)
 
 
+def _validate_model_binding(role_name, model_id, argv):
+    cli = Path(argv[0]).name
+    if cli not in ("agy", "claude", "pi", "codex"):
+        return
+    bindings = []
+    for i, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--model" or (cli == "codex" and arg == "-m"):
+            bindings.append(argv[i + 1] if i + 1 < len(argv) else None)
+        elif arg.startswith("--model="):
+            bindings.append(arg.partition("=")[2] if cli != "pi" else None)
+        elif cli == "codex" and arg.startswith("-m"):
+            bindings.append(arg[3:] if arg.startswith("-m=") else arg[2:])
+    if bindings != [model_id] or "{prompt}" in model_id or "{prompt_file}" in model_id:
+        _die(64, f"config '{role_name}.argv' must bind exactly one --model value matching '{role_name}.model_id'")
+
+
 def _validate_role_cfg(cfg, role_name):
     if role_name not in cfg or not isinstance(cfg[role_name], dict):
         _die(64, f"config missing object '{role_name}'")
@@ -308,6 +326,7 @@ def _validate_role_cfg(cfg, role_name):
     argv = rcfg.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
         _die(64, f"config '{role_name}.argv' must be a non-empty list of strings")
+    _validate_model_binding(role_name, model_id.strip(), argv)
     prompt_via = rcfg.get("prompt_via", "arg")
     if prompt_via not in ("arg", "stdin"):
         _die(64, f"config '{role_name}.prompt_via' must be 'arg' or 'stdin'")

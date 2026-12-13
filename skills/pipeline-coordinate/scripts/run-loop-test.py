@@ -151,6 +151,39 @@ def _run(*args, env=None):
     return subprocess.run([sys.executable, str(RUNNER), *args], capture_output=True, text=True, env=env)
 
 
+def _check_model_bindings(root, git_env, check):
+    repo = _mk_fresh_repo(root, "bindings", git_env=git_env)
+    config = root / "bindings.json"
+    example = RUNNER.parents[2] / "pipe" / "runners.example.json"
+    cfg = json.loads(example.read_text(encoding="utf-8"))
+    reviewer = cfg["reviewer"]["model_id"]
+    impl = cfg["implementer"]["model_id"]
+    for role, model, argv, valid in (
+        ("reviewer", reviewer, ["/opt/bin/codex", "exec", "-m", impl, "-"], False),
+        ("planner", "plan", ["agy", "--mode", "auto", "-p", "{prompt}"], False),
+        ("implementer", impl, ["pi", "--", "--model", impl, "{prompt}"], False),
+        ("implementer", impl, ["pi", "--model=" + impl, "{prompt}"], False),
+        ("implementer_escalated", "strong", ["claude", "--model=wrong", "-p", "{prompt}"], False),
+        ("reviewer", reviewer, ["codex", "-m", reviewer, "--model=wrong"], False),
+        ("reviewer", reviewer, ["codex", "--model"], False),
+        ("reviewer", "{prompt}", ["codex", "-m", "{prompt}"], False),
+        ("reviewer", "x{prompt_file}", ["codex", "-m", "x{prompt_file}"], False),
+        ("reviewer", reviewer, ["codex", "exec", "-m" + reviewer, "-"], True),
+        ("reviewer", reviewer, ["codex", "exec", "-m=" + reviewer, "-"], True),
+        ("reviewer", reviewer, ["codex", "exec", "--model=" + reviewer, "--", "-m"], True),
+        ("reviewer", reviewer, ["python3", "-m", "custom_runner"], True),
+    ):
+        case = {**cfg, role: dict(cfg[role], model_id=model, argv=argv)}
+        config.write_text(json.dumps(case), encoding="utf-8")
+        result = _run("resume", "--background", "--repo", str(repo), "--feature", FEATURE,
+                      "--config", str(config), env=git_env)
+        if valid:
+            ok = result.returncode == 4 and "current.json" in result.stderr
+        else:
+            ok = result.returncode == 64 and role in result.stderr and "model_id" in result.stderr
+        check(f"binding-{role}-{argv}", ok, f"rc={result.returncode} {result.stderr}")
+
+
 def run_all():
     passed = 0
     failed = 0
@@ -173,6 +206,7 @@ def run_all():
         git_env = os.environ.copy()
         git_env["HOME"] = str(fake_home)
         git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        _check_model_bindings(root, git_env, check)
 
         stubs = root / "stubs"
         stubs.mkdir()

@@ -137,7 +137,7 @@ python3 "$RUNNER" init-config
 ```
 
 配置要点：
-1. **`argv` 必须显式绑定模型参数**（`--model` / `-m`），且不含 shell 语法（直接 JSON 字符串数组，不用 `shell=True`）。
+1. **换模型时同步修改 `model_id` 和 `argv`**。直接调用 `agy`、`claude`、`pi` 或 `codex` 时，在 `--` 之前写一次 `--model <模型名>`（Codex 也可用 `-m`）。模型名须与 `model_id` 一致，否则启动前退出并返回 64。用 JSON 字符串数组传参，不写 shell 语法。自定义包装器需自行保证绑定一致，runner 无法核实别名背后实际提供服务的模型。
 2. **传参方式**：支持 `prompt_via: "arg"`（在 `argv` 中放 `{prompt}` 或 `{prompt_file}`）或 `prompt_via: "stdin"`（如 `codex exec --json -s read-only -m <model> -`）。
 3. **进阶可选 `implementer_escalated`**：首次使用可完全省略。需要「平时用最便宜模型、仅在 **Step 4 打回**或 **`verify` 失败**时自动切更强模型」时，再按 [runners.example.json](../skills/pipe/runners.example.json) 补一个 `implementer_escalated` 块（切勿填 `null`）。
 4. **真实 token 遥测**：`codex --json`、`claude --output-format json`、`agy --output-format json`、`pi --mode json` 会自动解析真实 token/cost；其他纯文本 CLI 也能正常运行（仅 `usage` 记为 `null`）。更多跨 CLI 预设见 [runners.example.json](../skills/pipe/runners.example.json)。
