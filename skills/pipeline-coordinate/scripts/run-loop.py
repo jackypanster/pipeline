@@ -2448,11 +2448,14 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             ) + "\n"
             by_tag = f"reviewer:{rev_cfg['model_id']}"
 
+        final_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
+        final_br = _git(wt_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+        final_dirty = _git(wt_dir, ["status", "--porcelain", "-uall"]).stdout.strip()
+        if final_sha != after_sha or final_br != feat_branch or final_dirty:
+            _die(4, f"worktree mutated during Step 4 review (expected {feat_branch}@{after_sha}, "
+                    f"got {final_br}@{final_sha}, dirty={bool(final_dirty)})")
+
         if verdict == "ACCEPT":
-            final_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
-            final_br = _git(wt_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
-            if final_sha != after_sha or final_br != feat_branch or _git(wt_dir, ["status", "--porcelain"]).stdout.strip():
-                _die(4, f"worktree mutated during Step 4 review (expected {feat_branch}@{after_sha}, got {final_br}@{final_sha})")
             if do_push:
                 _ensure_remote_feature_sha(wt_dir, feat_branch, after_sha)
             rev_file = _next_review_file(reviews_dir, "code-review")

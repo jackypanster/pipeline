@@ -575,23 +575,33 @@ sys.exit(1 if n == 2 else 0)
               and "VERDICT: REJECT | CAUSE: impl_bug" in cr19_1,
               f"rc={r19.returncode} impl_runs={impl_runs19} cur19={cur19} cr19_1={cr19_1[:100]!r} err={r19.stderr}")
 
-        # 20. Reviewer mutating worktree during ACCEPT fails closed (exit 4) with clean trunk and NO report left behind
+        # 20. A reviewer edit must stop both verdicts before recording a review or dispatching rework.
         rev_mutate = stubs / "rev-mutate.py"
         _write_exe(rev_mutate, """#!/usr/bin/env python3
 import sys
 from pathlib import Path
 _ = sys.stdin.read()
 Path("stray_reviewer_edit.tmp").write_text("oops\\n")
-print("VERDICT: ACCEPT | CAUSE: none")
+print(sys.argv[1])
 """)
-        w20 = _mk_fixture(root, "t20", git_env=git_env)
-        c20 = _mk_config(root, "t20", [str(impl_ok), str(root / "cnt20"), "{prompt}"], [str(rev_mutate)])
-        r20 = _run("phase2", "--repo", str(w20), "--config", str(c20), env=git_env)
-        trunk_dirty20 = _git(w20, "status", "--porcelain", env=git_env)
-        rev20_exists = (w20 / ".pipeline" / FEATURE / "reviews" / "code-review-01.md").exists()
-        check("20-final-check-fail-leaves-trunk-clean-no-accept-file",
-              r20.returncode == 4 and not trunk_dirty20 and not rev20_exists,
-              f"rc={r20.returncode} dirty={trunk_dirty20!r} rev_exists={rev20_exists} err={r20.stderr}")
+        for verdict, cause in (("ACCEPT", "none"), ("REJECT", "weak_test"), ("REJECT", "env")):
+            name = f"20-step4-dirty-{verdict}-{cause}"
+            w20 = _mk_fixture(root, name, git_env=git_env)
+            if cause == "env":
+                _git(w20, "config", "status.showUntrackedFiles", "no", env=git_env)
+            counter = root / f"{name}.count"
+            c20 = _mk_config(root, name, [str(impl_ok), str(counter), "{prompt}"],
+                             [str(rev_mutate), f"VERDICT: {verdict} | CAUSE: {cause}"])
+            r20 = _run("phase2", "--repo", str(w20), "--config", str(c20), env=git_env)
+            cur20 = json.loads((w20 / ".pipeline/current.json").read_text())
+            feature_dir = w20 / ".pipeline" / FEATURE
+            residue = w20 / ".git/pipeline-worktrees" / FEATURE / "stray_reviewer_edit.tmp"
+            check(name, r20.returncode == 4 and "worktree mutated" in r20.stderr
+                  and not _git(w20, "status", "--porcelain", "-uall", env=git_env)
+                  and counter.read_text() == "1" and cur20["review_rejects"] == 0
+                  and " · review→" not in (feature_dir / "journal.md").read_text()
+                  and not (feature_dir / "reviews/code-review-01.md").exists() and residue.is_file(),
+                  f"rc={r20.returncode} calls={counter.read_text()} cur={cur20} err={r20.stderr}")
 
         # 21. Git `ident` checkout filter expands `$Id$` in working tree, but Step 2 + Phase II both consume immutable committed blob!
         w21 = _mk_fixture(root, "t21", tail_trans="plan→plan-review · completed", pin_approved_blob=False, git_env=git_env)
