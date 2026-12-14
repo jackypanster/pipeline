@@ -42,6 +42,7 @@ codebase facts into a zero-inference-space plan. Neither writes files; YOU own a
    - `## Acceptance Matrix (T1–T10)` — observable behavior, inputs, and expected outputs/exit codes (NO hardcoded private function names; every T-row must be unit/integration testable).
    - `## Assumptions` — labeled `human-confirmed` / `code-verified` / `assumed`.
    - Optional `## Re-plan / Escalate Triggers` — 1–3 concrete stop conditions (for example, a complexity/line budget, or escalate to `plan_design` when fixes keep bolting ad-hoc patches onto the same function/module).
+   - Before handoff, run `python3 <this skill's base dir>/../pipeline-preflight/scripts/check-plan.py --draft <feature> .pipeline/<feature>/plan.md`. Fix any errors before committing. Use one nonempty list or table row per T ID.
 6. **Commit + push once to trunk:** set `current.json.stage = "plan"`, append `plan→plan-review · completed` to `.pipeline/<feature>/journal.md` (physical END), `git add` `plan.md` (+ optional `CONTEXT.md`/`docs/adr/*`/`control.json`) + `current.json` + `journal.md`, commit once, push.
 7. **Print handoff** to **`pipeline-plan-review`** (independent reviewer model B ≠ planner model A). If running local headless Step 2 (`run-loop.py review-plan`), invoke it now; loop up to 2 revisions (3rd `REJECT` ⇒ STOP for human).
 

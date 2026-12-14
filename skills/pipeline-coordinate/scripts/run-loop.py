@@ -72,12 +72,6 @@ DIFF_INLINE_LIMIT = 200_000
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 DEFAULT_CONFIG_PATH = "~/.config/pipeline/runners.json"
 
-PLAN_VERDICT_RE = re.compile(
-    r"^VERDICT: (ACCEPT|ACCEPT WITH NITS|REJECT) \| CAUSE: (none|plan_fact|plan_design|scope|env)$"
-)
-CODE_VERDICT_RE = re.compile(
-    r"^VERDICT: (ACCEPT|REJECT) \| CAUSE: (none|impl_bug|weak_test|scope|plan_fact|plan_design|env)$"
-)
 SHORT_CIRCUIT_CAUSES = ("plan_fact", "plan_design", "env")
 PHASE1_PLAN_TAILS = (
     None,
@@ -1639,24 +1633,6 @@ def _next_review_file(reviews_dir, prefix):
     return reviews_dir / f"{prefix}-{highest + 1:02d}.md"
 
 
-def parse_verdict(text, mode):
-    """Exact physical line-1 match for VERDICT | CAUSE. Returns (verdict, cause) or (None, reason)."""
-    lines = (text or "").splitlines()
-    if not lines:
-        return None, "empty reviewer output"
-    first = lines[0].rstrip("\r")
-    rx = PLAN_VERDICT_RE if mode == "plan" else CODE_VERDICT_RE
-    m = rx.match(first)
-    if not m:
-        return None, f"malformed physical line-1 verdict: {first[:120]!r}"
-    verdict, cause = m.group(1), m.group(2)
-    if verdict in ("ACCEPT", "ACCEPT WITH NITS") and cause != "none":
-        return None, f"invalid pairing: {verdict} requires CAUSE: none (got {cause})"
-    if verdict == "REJECT" and cause == "none":
-        return None, "invalid pairing: REJECT requires non-none CAUSE"
-    return verdict, cause
-
-
 def _strip_dot_slash(path_str):
     norm = path_str.replace("\\", "/")
     while norm.startswith("./"):
@@ -1877,6 +1853,7 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
         f"You are Step 2 (pipeline-plan-review) reviewing .pipeline/{feature}/plan.md (blob {plan_blob}) in {repo}.\n"
         "Spot-check >=3 citations from Baseline Evidence against real repo files, verify <=10 specs, "
         "T1-T10 observable acceptance matrix, verify commands, and forbid-paths.\n"
+        "Follow the verdict with verification evidence and findings.\n"
         "Physical line 1 of your reply MUST be EXACTLY:\n"
         "VERDICT: <ACCEPT|ACCEPT WITH NITS|REJECT> | CAUSE: <none|plan_fact|plan_design|scope|env>\n"
         "(ACCEPT / ACCEPT WITH NITS require CAUSE: none; REJECT requires a non-none CAUSE.)\n\n"
@@ -1886,7 +1863,7 @@ def _step2_review_plan_locked(repo, feature, cur, cur_path, trunk, trunk_head, r
     if timed_out or rc != 0:
         _die(4, f"reviewer CLI failed (rc={rc}, timed_out={timed_out}): {err.strip()[:300]}")
 
-    verdict, cause = parse_verdict(out, mode="plan")
+    verdict, cause = check_plan.check_review(out, mode="plan")
     if verdict is None:
         _die(4, f"step 2 fail-closed: {cause}")
 
@@ -2371,28 +2348,25 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
         _emit(status="running", phase="phase2", step="review", head_sha=after_sha, review_rejects=review_rejects)
         impl_report_text = impl_report.read_text(encoding="utf-8") if impl_report.is_file() else ""
         step4_verify, step4_vfail = _run_verify_pass(wt_dir, feat_branch, after_sha, verify_cmds, verify_timeout)
-        det_reject = None
+        rev_body = None
         if step4_vfail is not None:
             fcmd, frc, fto, ftail = step4_vfail
-            det_reject = (
-                "impl_bug",
+            quoted_tail = "\n".join(f"> {line}" for line in ftail.splitlines())
+            rev_body = (
                 f"VERDICT: REJECT | CAUSE: impl_bug\n"
                 f"Reviewed-Head: {feat_branch}@{after_sha}\n"
                 f"Reviewer: deterministic-step4-gate\n\n"
-                f"Step 4 independent verify re-run failed for `{fcmd}` (rc={frc}, timeout={fto}):\n{ftail}\n",
+                f"Step 4 independent verify re-run failed for `{fcmd}` (rc={frc}, timeout={fto}):\n{quoted_tail}\n"
             )
         elif not re.search(r"(?m)^## Assumptions\s*$", impl_report_text):
-            det_reject = (
-                "scope",
+            rev_body = (
                 f"VERDICT: REJECT | CAUSE: scope\n"
                 f"Reviewed-Head: {feat_branch}@{after_sha}\n"
                 f"Reviewer: deterministic-step4-gate\n\n"
-                "Missing `## Assumptions` section in impl-report.md (CONTRACT §Anti-cheat #4).\n",
+                "Missing `## Assumptions` section in impl-report.md (CONTRACT §Anti-cheat #4).\n"
             )
 
-        if det_reject is not None:
-            verdict, cause = "REJECT", det_reject[0]
-            rev_body = det_reject[1]
+        if rev_body is not None:
             by_tag = f"reviewer:{rev_cfg['model_id']}(deterministic-gate)"
         else:
             diff_stat, stat_non_utf8 = _git_lossy_text(wt_dir, ["diff", "--stat", f"{base_sha}..{after_sha}"])
@@ -2416,6 +2390,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                 "3. Mutation / assertion-strength audit: if writable, break 1-2 core logic branches and confirm tests fail (revert immediately); "
                 "if read-only, record per-T-row logic-inversion evidence proving each test would fail on broken logic. Hollow/mocked tests => REJECT | CAUSE: weak_test.\n"
                 "4. Check for real bugs, regressions, scope creep, or plan/env flaws (CAUSE: plan_fact|plan_design|env).\n"
+                "Follow the verdict with audit evidence and findings. The runner adds Reviewed-Head and Reviewer.\n"
                 "Physical line 1 of your reply MUST be EXACTLY:\n"
                 "VERDICT: <ACCEPT|REJECT> | CAUSE: <none|impl_bug|weak_test|scope|plan_fact|plan_design|env>\n"
                 "(Strict binary: no ACCEPT WITH NITS. ACCEPT requires CAUSE: none; REJECT requires non-none CAUSE.)\n\n"
@@ -2437,16 +2412,16 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             if rto or rrc != 0:
                 _die(4, f"reviewer CLI failed (rc={rrc}, timed_out={rto}): {rerr.strip()[:300]}")
 
-            verdict, cause = parse_verdict(rout, mode="code")
-            if verdict is None:
-                _die(4, f"step 4 fail-closed: {cause}")
-
-            rev_lines = rout.strip().splitlines()
-            rev_body = "\n".join(
-                [rev_lines[0], f"Reviewed-Head: {feat_branch}@{after_sha}", f"Reviewer: {rev_cfg['model_id']}"]
-                + rev_lines[1:]
-            ) + "\n"
+            rev_lines = rout.splitlines()
+            if not any(line.strip().startswith("Reviewed-Head:") for line in rev_lines):
+                rev_lines.insert(1, f"Reviewed-Head: {feat_branch}@{after_sha}")
+            rev_lines.insert(2, f"Reviewer: {rev_cfg['model_id']}")
+            rev_body = "\n".join(rev_lines) + "\n"
             by_tag = f"reviewer:{rev_cfg['model_id']}"
+
+        verdict, cause = check_plan.check_review(rev_body, mode="code", expected_head=f"{feat_branch}@{after_sha}")
+        if verdict is None:
+            _die(4, f"step 4 fail-closed: {cause}")
 
         final_sha = _git(wt_dir, ["rev-parse", "HEAD"]).stdout.strip()
         final_br = _git(wt_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
@@ -2637,8 +2612,9 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
             "   ---\n"
             "   (Replace `forbid-paths: []` with a YAML list when paths are forbidden; never append "
             "trailing inline comments to YAML list lines.)\n"
-            "   Body MUST include `## Baseline Evidence` (>=3 verified `file:line` citations), "
-            "`## Specifications` (<=10 specs), and `## Acceptance Matrix (T1-T10)` (observable rules).\n"
+            "   Body MUST include `## Baseline Evidence` (>=3 distinct verified `file:line` citations), "
+            "`## Specifications` (1-10 numbered specs), and `## Acceptance Matrix (T1-T10)` "
+            "(one nonempty row per T1 through T10, e.g. T1: expected result).\n"
             f"3. STRICT WRITE-SET: ONLY write `.pipeline/{feature}/plan.md` (and optionally "
             f"`.pipeline/{feature}/CONTEXT.md` or `.pipeline/{feature}/docs/adr/*.md`). NEVER edit product code/tests, "
             "`current.json`, or `journal.md`. NEVER run `git commit` or `git push` — the runner commits atomically.\n"
@@ -2707,7 +2683,10 @@ def _run_step1_planner_locked(repo, feature, cur, cur_path, trunk, trunk_head, p
                 continue
             _die(4, f"planner did not modify .pipeline/{feature}/plan.md after Step 2 rejection")
 
-        plan_text = plan_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            plan_text = plan_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            _die(4, f"planner wrote invalid UTF-8 to {plan_path}: {exc}")
         meta, meta_errs = check_plan.extract_plan_meta_from_text(plan_text, expected_feature=feature)
         if meta and meta.get("planner_model") and _norm_model(meta["planner_model"]) != _norm_model(plan_cfg["model_id"]):
             meta_errs.append(f"planner_model mismatch (plan.md={meta['planner_model']} != config={plan_cfg['model_id']})")

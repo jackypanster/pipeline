@@ -80,6 +80,9 @@ Every `plan-review-NN.md` and `code-review-NN.md` MUST begin on **physical line 
   (Strictly binary — no `ACCEPT WITH NITS` on code. `ACCEPT` requires `CAUSE: none`; `REJECT`
   requires non-`none` cause.)
 - Malformed or missing line 1 ⇒ **fail closed, STOP for human**.
+- Include one verdict and a nonempty account of the checks or findings. A heading or reviewer
+  metadata alone does not count. Code reviews must name the exact `Reviewed-Head` once.
+  A malformed report stops the stage before it records a decision or changes a rejection count.
 
 ## Target repo layout (`.pipeline/` on trunk)
 
@@ -120,6 +123,18 @@ disagreement (`stage ∉ {tail.from, tail.to}`), the **`journal.md` tail wins**.
 Every stage appends one entry to `journal.md` in its single trunk metadata commit.
 
 ## Anti-cheat & quality gates
+
+Both the runner and interactive stages use `pipeline-preflight/scripts/check-plan.py`.
+Before committing, validate the draft plan or review. Preflight still checks the committed plan
+blob on entry to Steps 2–4. The checker reads these level-two sections outside fenced examples:
+
+- `## Baseline Evidence` needs three distinct `file:line` references.
+- `## Specifications` needs 1 to 10 numbered items, such as `S1. ...` or `1. ...`.
+- `## Acceptance Matrix (T1-T10)` needs one nonempty row per ID. Use a list or table,
+  such as `- T1: expected result` or `| T1 | expected result |`.
+
+The reviewer still verifies that citations are real, assertions cover the specified behavior,
+and the reported evidence supports the verdict.
 
 1. **Zero-inference-space `plan.md` (Steps 1–2):** YAML frontmatter with explicit non-empty `verify:`
    list, explicit `forbid-paths:` list (`[]` allowed), `planner_model`, no duplicate keys; body has

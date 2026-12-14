@@ -17,10 +17,16 @@ from pathlib import Path
 
 RUNNER = Path(__file__).resolve().parent / "run-loop.py"
 FEATURE = "demo-feat"
+PLAN_BODY = (
+    "## Baseline Evidence\n- README.md:1\n- README.md:2\n- README.md:3\n"
+    "## Specifications\n1. {spec}\n"
+    "## Acceptance Matrix (T1-T10)\n"
+    + "".join(f"- T{i}: delivered.txt exists after round {i}\n" for i in range(1, 11))
+)
 
 
 def _write_exe(path, body):
-    path.write_text(body, encoding="utf-8")
+    path.write_text(body.replace("PLAN_BODY", repr(PLAN_BODY)), encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
@@ -46,7 +52,7 @@ def _mk_fixture(root, name, *, verify_cmds=None, forbid_paths=None, stage="plan-
     _git(work, "config", "user.email", "test@example.invalid", env=git_env)
     _git(work, "config", "commit.gpgsign", "false", env=git_env)
 
-    (work / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (work / "README.md").write_text("# Demo\nCreate delivered.txt.\nCommit the result.\n", encoding="utf-8")
     (work / "secrets").mkdir()
     (work / "secrets" / "key.txt").write_text("do-not-touch\n", encoding="utf-8")
     pdir = work / ".pipeline" / FEATURE
@@ -62,9 +68,7 @@ def _mk_fixture(root, name, *, verify_cmds=None, forbid_paths=None, stage="plan-
         + "".join(f'  - "{c}"\n' for c in vlist)
         + forbid_block
         + "---\n"
-        "## Baseline Evidence\n- README.md:1\n"
-        "## Specifications\n1. Create delivered.txt\n"
-        "## Acceptance Matrix (T1-T10)\n- T1: delivered.txt exists\n"
+        + PLAN_BODY.format(spec="Create delivered.txt")
     )
     (pdir / "plan.md").write_text(plan_md, encoding="utf-8")
     (pdir / "journal.md").write_text(
@@ -123,7 +127,7 @@ def _mk_fresh_repo(root, name, *, git_env=None):
     _git(work, "config", "user.name", "test", env=git_env)
     _git(work, "config", "user.email", "test@example.invalid", env=git_env)
     _git(work, "config", "commit.gpgsign", "false", env=git_env)
-    (work / "README.md").write_text("# Fresh Repo\n", encoding="utf-8")
+    (work / "README.md").write_text("# Fresh Repo\nCreate delivered.txt.\nCommit the result.\n", encoding="utf-8")
     _git(work, "add", "-A", env=git_env)
     _git(work, "commit", "--quiet", "-m", "initial", env=git_env)
     _git(work, "push", "--quiet", "-u", "origin", "main", env=git_env)
@@ -149,6 +153,44 @@ def _mk_config(root, name, impl_cmd, rev_cmd, *, planner_cmd=None, planner_model
 
 def _run(*args, env=None):
     return subprocess.run([sys.executable, str(RUNNER), *args], capture_output=True, text=True, env=env)
+
+
+def _check_artifacts(root, check):
+    checker = RUNNER.parents[2] / "pipeline-preflight" / "scripts" / "check-plan.py"
+    artifact = root / "artifact.md"
+
+    def validate(name, text, rc, *args):
+        artifact.write_text(text, encoding="utf-8")
+        result = subprocess.run([sys.executable, str(checker), *args[:2], str(artifact), *args[2:]],
+                                capture_output=True, text=True)
+        check(name, result.returncode == rc, result.stdout + result.stderr)
+
+    header = f'---\nfeature: {FEATURE}\nplanner_model: a\nverify: ["true"]\nforbid-paths: []\n---\n'
+    plan = header + PLAN_BODY.format(spec="Create delivered.txt")
+    draft = ("--draft", FEATURE)
+    table = plan.split("- T1:")[0] + "".join(f"| **T{i}** | 输出 {i} |\n" for i in range(1, 11))
+    validate("draft-table", table.replace("T1-T10", "T1–T10"), 0, *draft)
+    nested = "".join(f"S{i}. Item\n  1. Detail\n  2. Detail\n" for i in range(1, 5))
+    validate("draft-nested", plan.replace("1. Create delivered.txt", nested).replace("T1:", "__T1__:"), 0, *draft)
+    validate("draft-empty", header, 2, *draft)
+    validate("draft-planner", plan.replace("planner_model: a", ""), 2, *draft)
+    validate("draft-duplicate-ref", plan.replace("README.md:3", "./README.md:2"), 2, *draft)
+    validate("draft-spec-limit", plan.replace("1. Create", "1. Extra\n" * 10 + "11. Create"), 2, *draft)
+    validate("draft-empty-row", table.replace("输出 10", "---"), 2, *draft)
+    validate("draft-fenced-row", plan.replace("- T9:", "```\n- T9:").replace("- T10:", "```\n- T10:"), 2, *draft)
+    validate("draft-wrong-section", plan.replace("- T8:", "## Notes\n- T8:"), 2, *draft)
+    head = f"feat/{FEATURE}@" + "a" * 40
+    code = ("--review", "code", head)
+    verdict = "VERDICT: ACCEPT | CAUSE: none\n"
+    report = verdict + f"Reviewed-Head: {head}\nReviewer: b\n"
+    validate("review-empty", verdict, 2, "--review", "plan")
+    validate("review-with-nits", verdict.replace("ACCEPT", "ACCEPT WITH NITS") + "Checked references.", 0, "--review", "plan")
+    validate("review-code", report + "Mutation caught.", 0, *code)
+    validate("review-metadata-only", report + "## Findings\n<!-- hidden -->\n---", 2, *code)
+    validate("review-metadata-table", report + "| Reviewer | b |\n|---|---|", 2, *code)
+    validate("review-wrong-head", report.replace(head, head[:-1] + "b") + "Mutation caught.", 2, *code)
+    validate("review-duplicate-verdict", report + verdict + "Checked.", 2, *code)
+    validate("review-code-nits", report.replace("ACCEPT", "ACCEPT WITH NITS") + "Checked.", 2, *code)
 
 
 def _check_model_bindings(root, git_env, check):
@@ -210,6 +252,7 @@ def run_all():
         git_env = os.environ.copy()
         git_env["HOME"] = str(fake_home)
         git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        _check_artifacts(root, check)
         _check_model_bindings(root, git_env, check)
 
         stubs = root / "stubs"
@@ -324,6 +367,39 @@ time.sleep(60)
         check("1-plan-accept-with-nits-pins-blob",
               r1.returncode == 0 and "plan-review→impl · completed" in j1 and len(cur1.get("approved_plan_blob", "")) == 40,
               f"rc={r1.returncode} cur={cur1} err={r1.stderr}")
+
+        work = _mk_fixture(root, "contract", tail_trans="plan→plan-review · completed",
+                           pin_approved_blob=False, git_env=git_env)
+        verdict = root / "verdict.txt"
+        verdict.write_text("VERDICT: ACCEPT | CAUSE: none\n")
+        config = _mk_config(root, "contract", [str(impl_ok), str(root / "cnt"), "{prompt}"], ["cat", str(verdict)])
+        head = _git(work, "rev-parse", "HEAD", env=git_env)
+        result = _run("review-plan", "--repo", str(work), "--config", str(config), env=git_env)
+        check("1b-empty-review-cannot-pin-plan",
+              result.returncode == 4 and "missing review evidence" in result.stderr
+              and _git(work, "rev-parse", "HEAD", env=git_env) == head
+              and not _git(work, "status", "--porcelain", env=git_env), result.stderr)
+
+        plan = work / ".pipeline" / FEATURE / "plan.md"
+        plan.write_text(plan.read_text().split("- T10:")[0])
+        _git(work, "commit", "--quiet", "-am", "omit T10", env=git_env)
+        head = _git(work, "rev-parse", "HEAD", env=git_env)
+        verdict.write_text("VERDICT: ACCEPT | CAUSE: none\nEvidence checked.\n")
+        result = _run("review-plan", "--repo", str(work), "--config", str(config), env=git_env)
+        check("1c-incomplete-matrix-cannot-reach-review",
+              result.returncode == 4 and "plan-acceptance-missing T10" in result.stderr
+              and _git(work, "rev-parse", "HEAD", env=git_env) == head
+              and not _git(work, "status", "--porcelain", env=git_env), result.stderr)
+
+        work = _mk_fixture(root, "unverified-code", git_env=git_env)
+        verdict.write_text("VERDICT: ACCEPT | CAUSE: none\nReviewer: b\n")
+        result = _run("phase2", "--repo", str(work), "--config", str(config), env=git_env)
+        feature_dir = work / ".pipeline" / FEATURE
+        check("1d-empty-code-review-does-not-arm-or-reject",
+              result.returncode == 4 and "missing review evidence" in result.stderr
+              and "impl→review · completed" in (feature_dir / "journal.md").read_text()
+              and not list((feature_dir / "reviews").glob("code-review-*.md"))
+              and json.loads((work / ".pipeline/current.json").read_text())["review_rejects"] == 0, result.stderr)
 
         # 2. pause_after_plan -> approve-plan (stage=impl consistent with human->impl) -> phase2 end-to-end
         w2 = _mk_fixture(root, "t2", tail_trans="plan→plan-review · completed", pause_after_plan=True, pin_approved_blob=False, git_env=git_env)
@@ -560,6 +636,7 @@ c = Path(sys.argv[1])
 n = int(c.read_text()) + 1 if c.exists() else 1
 c.write_text(str(n))
 # Pass on call 1 (Step 3 round 1), fail on call 2 (Step 4 round 1), pass on calls 3 & 4 (round 2)
+print("VERDICT: ACCEPT | CAUSE: none")
 sys.exit(1 if n == 2 else 0)
 """)
         w19 = _mk_fixture(root, "t19", verify_cmds=[f"test -f delivered.txt && {vflaky} {root / 'v19.cnt'}"], git_env=git_env)
@@ -572,7 +649,7 @@ sys.exit(1 if n == 2 else 0)
         impl_runs19 = (root / "cnt19").read_text().strip() if (root / "cnt19").exists() else "0"
         check("19-step4-verify-fail-routes-impl-bug-and-recovers",
               r19.returncode == 0 and cur19["review_rejects"] == 1 and impl_runs19 == "2"
-              and "VERDICT: REJECT | CAUSE: impl_bug" in cr19_1,
+              and "VERDICT: REJECT | CAUSE: impl_bug" in cr19_1 and "> VERDICT: ACCEPT | CAUSE: none" in cr19_1,
               f"rc={r19.returncode} impl_runs={impl_runs19} cur19={cur19} cr19_1={cr19_1[:100]!r} err={r19.stderr}")
 
         # 20. A reviewer edit must stop both verdicts before recording a review or dispatching rework.
@@ -583,6 +660,7 @@ from pathlib import Path
 _ = sys.stdin.read()
 Path("stray_reviewer_edit.tmp").write_text("oops\\n")
 print(sys.argv[1])
+print("Evidence checked.")
 """)
         for verdict, cause in (("ACCEPT", "none"), ("REJECT", "weak_test"), ("REJECT", "env")):
             name = f"20-step4-dirty-{verdict}-{cause}"
@@ -616,9 +694,7 @@ print(sys.argv[1])
             "  - \"test -f delivered.txt && test '$Id$' = '$''Id''$'\"\n"
             "forbid-paths: []\n"
             "---\n"
-            "## Baseline Evidence\n- README.md:1\n"
-            "## Specifications\n1. ident test\n"
-            "## Acceptance Matrix (T1-T10)\n- T1: delivered.txt\n"
+            + PLAN_BODY.format(spec="ident test")
         )
         p21 = w21 / ".pipeline" / FEATURE / "plan.md"
         p21.write_text(ident_plan, encoding="utf-8")
@@ -676,9 +752,7 @@ print("Checked non-UTF-8 diff.")
             "  - \"test -f delivered.txt\"\r\n"
             "forbid-paths: []\r\n"
             "---\r\n"
-            "## Baseline Evidence\r\n- README.md:1\r\n"
-            "## Specifications\r\n1. CRLF plan test\r\n"
-            "## Acceptance Matrix (T1-T10)\r\n- T1: delivered.txt\r\n"
+            + PLAN_BODY.format(spec="CRLF plan test").replace("\n", "\r\n")
         )
         p23.write_bytes(crlf_plan.encode("utf-8"))
         _git(w23, "-c", "core.autocrlf=false", "add", str(p23), env=git_env)
@@ -712,7 +786,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: frontier-a\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. revision {n}\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec=f"revision {n}"),
     encoding="utf-8",
 )
 print(f"authored plan revision {n}")
@@ -789,7 +863,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: frontier-a\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. Use JSON per human answer\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec="Use JSON per human answer"),
     encoding="utf-8",
 )
 print("authored plan after human answer")
@@ -1013,7 +1087,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: frontier-a\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. ADR test\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec="ADR test"),
     encoding="utf-8",
 )
 adr = Path(adr_rel)
@@ -1096,7 +1170,7 @@ print("NEEDS_HUMAN: capture prompt only")
                 fm_lines34.append(s)
                 if s == "---":
                     break
-        sample_plan34 = "\n".join(fm_lines34) + "\nbody\n"
+        sample_plan34 = "\n".join(fm_lines34) + "\n" + PLAN_BODY.format(spec="Validate prompt sample")
         import importlib.util as _ilu
         cp_path = Path(__file__).resolve().parents[2] / "pipeline-preflight" / "scripts" / "check-plan.py"
         cp_spec = _ilu.spec_from_file_location("cp34", str(cp_path))
@@ -1215,7 +1289,7 @@ print("NEEDS_HUMAN: capture prompt only")
         bad_txt, bad_u = rl_mod.parse_cli_output(bad_raw)
         agy_leading_nl = json.dumps({"conversation_id": "c1", "status": "SUCCESS", "response": "\nVERDICT: ACCEPT | CAUSE: none\n", "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}})
         lead_txt, lead_u = rl_mod.parse_cli_output(agy_leading_nl)
-        lead_v, _ = rl_mod.parse_verdict(lead_txt, mode="code")
+        lead_v, _ = cp_mod.parse_verdict(lead_txt, mode="code")
         check("36-parse-cli-output-plaintext-and-malformed-fallback",
               (pt_txt, pt_u) == (pt_raw, None)
               and (mx_txt, mx_u) == (mixed_raw, None)
@@ -1238,7 +1312,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. rev {n}\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec=f"rev {n}"),
     encoding="utf-8",
 )
 print(json.dumps({
@@ -1354,7 +1428,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: claude-opus\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. Use JSON\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec="Use JSON"),
     encoding="utf-8",
 )
 print(json.dumps({
@@ -1536,23 +1610,23 @@ sys.exit(1)
             json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "VERDICT: ACCEPT | CAUSE: none"}}),
         ]) + "\n"
         mc_txt, mc_u = rl_mod.parse_cli_output(mixed_codex)
-        mc_v, _ = rl_mod.parse_verdict(mc_txt, mode="code")
+        mc_v, _ = cp_mod.parse_verdict(mc_txt, mode="code")
 
         bare_result = json.dumps({"type": "result", "result": "VERDICT: ACCEPT | CAUSE: none"})
         br_txt, br_u = rl_mod.parse_cli_output(bare_result)
-        br_v, _ = rl_mod.parse_verdict(br_txt, mode="code")
+        br_v, _ = cp_mod.parse_verdict(br_txt, mode="code")
 
         custom_claude = json.dumps({"type": "result", "subtype": "database", "result": "VERDICT: ACCEPT | CAUSE: none", "usage": {"output_tokens": 2}})
         cc43_txt, cc43_u = rl_mod.parse_cli_output(custom_claude)
-        cc43_v, _ = rl_mod.parse_verdict(cc43_txt, mode="code")
+        cc43_v, _ = cp_mod.parse_verdict(cc43_txt, mode="code")
 
         custom_agy = json.dumps({"status": "SUCCESS", "response": "VERDICT: ACCEPT | CAUSE: none"})
         ca43_txt, ca43_u = rl_mod.parse_cli_output(custom_agy)
-        ca43_v, _ = rl_mod.parse_verdict(ca43_txt, mode="code")
+        ca43_v, _ = cp_mod.parse_verdict(ca43_txt, mode="code")
 
         custom_agy_pending = json.dumps({"status": "PENDING", "duration_seconds": 0.1, "response": "VERDICT: ACCEPT | CAUSE: none"})
         cap43_txt, cap43_u = rl_mod.parse_cli_output(custom_agy_pending)
-        cap43_v, _ = rl_mod.parse_verdict(cap43_txt, mode="code")
+        cap43_v, _ = cp_mod.parse_verdict(cap43_txt, mode="code")
 
         unhash_raw = json.dumps({"type": [], "result": "x"})
         uh_txt, uh_u = rl_mod.parse_cli_output(unhash_raw)
@@ -1582,7 +1656,7 @@ sys.exit(1)
             "usage": {"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 5, "totalTokens": 15},
         }]})
         pb_txt, _ = rl_mod.parse_cli_output(pi_blocks_ok)
-        pb_v, _ = rl_mod.parse_verdict(pb_txt, mode="code")
+        pb_v, _ = cp_mod.parse_verdict(pb_txt, mode="code")
 
         pi_blocks_split = json.dumps({"type": "agent_end", "messages": [{
             "role": "assistant",
@@ -1593,7 +1667,7 @@ sys.exit(1)
             "usage": {"input": 10, "cacheRead": 0, "cacheWrite": 0, "output": 5, "totalTokens": 15},
         }]})
         ps_txt, _ = rl_mod.parse_cli_output(pi_blocks_split)
-        ps_v, _ = rl_mod.parse_verdict(ps_txt, mode="code")
+        ps_v, _ = cp_mod.parse_verdict(ps_txt, mode="code")
 
         pi_ma = {"role": "assistant", "content": [{"type": "text", "text": "Part A"}], "usage": {"input": 100, "cacheRead": 0, "cacheWrite": 0, "output": 10, "totalTokens": 110, "cost": {"total": 0.01}}}
         pi_mb = {"role": "assistant", "content": [{"type": "text", "text": "Part B"}], "usage": {"input": 200, "cacheRead": 0, "cacheWrite": 0, "output": 20, "totalTokens": 220, "cost": {"total": 0.02}}}
@@ -1697,7 +1771,7 @@ sys.exit(1)
             json.dumps({"type": "agent_settled", "aborted": False}),
         ])
         pi_efc_txt, pi_efc_u, pi_efc_err = rl_mod._parse_cli_output_detail(pi_empty_final_cycle)
-        pi_efc_v, _ = rl_mod.parse_verdict(pi_efc_txt, "plan")
+        pi_efc_v, _ = cp_mod.parse_verdict(pi_efc_txt, "plan")
 
         pi_same_ts_a = {"role": "assistant", "content": [{"type": "text", "text": "VERDICT: ACCEPT | CAUSE: none"}], "stopReason": "stop", "timestamp": 200, "usage": {"input": 8, "cacheRead": 0, "cacheWrite": 0, "output": 2, "totalTokens": 10}}
         pi_same_ts_e = {"role": "assistant", "content": [{"type": "text", "text": ""}], "stopReason": "error", "errorMessage": "provider failed", "timestamp": 200, "usage": {"input": 5, "cacheRead": 0, "cacheWrite": 0, "output": 0, "totalTokens": 5}}
@@ -1724,7 +1798,7 @@ sys.exit(1)
             json.dumps({"type": "agent_settled", "aborted": False}),
         ])
         pi_eai_txt, pi_eai_u, pi_eai_err = rl_mod._parse_cli_output_detail(pi_empty_after_interrupted)
-        pi_eai_v, _ = rl_mod.parse_verdict(pi_eai_txt, "plan")
+        pi_eai_v, _ = cp_mod.parse_verdict(pi_eai_txt, "plan")
 
         pi_replay_stale_msg = "\n".join([
             json.dumps({"type": "agent_end", "messages": [pi_csr_a, pi_csr_e]}),
@@ -1977,7 +2051,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. recovered\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec="recovered"),
     encoding="utf-8",
 )
 print(json.dumps({
@@ -2048,7 +2122,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: agy-frontier\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    f"## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. after stop\\n## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt\\n",
+    + PLAN_BODY.format(spec="after stop"),
     encoding="utf-8",
 )
 print(json.dumps({
@@ -2213,8 +2287,7 @@ p = Path(".pipeline") / feat / "plan.md"
 p.parent.mkdir(parents=True, exist_ok=True)
 p.write_text(
     f"---\\nfeature: {feat}\\nplanner_model: frontier-a\\nverify:\\n  - \\"test -f delivered.txt\\"\\nforbid-paths: []\\n---\\n"
-    "## Baseline Evidence\\n- README.md:1\\n## Specifications\\n1. Create delivered.txt\\n"
-    "## Acceptance Matrix (T1-T10)\\n- T1: delivered.txt exists\\n",
+    + PLAN_BODY.format(spec="Create delivered.txt"),
     encoding="utf-8",
 )
 print("Plan authored.")
