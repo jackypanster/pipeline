@@ -16,7 +16,7 @@ Preserve `control.json`; never modify it.
 
 ## Steps
 
-0. **Preflight** — run `bash <this skill's base dir>/../pipeline-preflight/scripts/preflight.sh --stage plan-review` (+ five envelope fields if present). `0` ⇒ pull, `current.json`, slot resolve, guard, and `plan.md` frontmatter check DONE; `3` ⇒ verify named check(s) yourself, STOP on failure; else ⇒ STOP.
+0. **Preflight** — run `bash <this skill's base dir>/../pipeline-preflight/scripts/preflight.sh --stage plan-review` (+ five envelope fields if present). `0` ⇒ pull, `current.json`, slot resolve, guard, and `plan.md` structure check DONE; `3` ⇒ verify named check(s) yourself, STOP on failure; else ⇒ STOP.
 1. **Model-independence check:** require a known `planner_model` (from `plan.md` or `current.json`). If `planner_model` is missing/unknown OR matches your own model, **STOP** — never grade your own plan or proceed without verified model separation.
 2. **Read committed `plan.md` blob:** read `git cat-file blob "$(git rev-parse HEAD:.pipeline/<feature>/plan.md)"` (the exact immutable blob you will pin as `approved_plan_blob`, unaffected by checkout filters) plus `CONTEXT.md` / ADRs / prior `plan-review-*.md` if present.
 3. **Adversarial verification (read-only against code):**
@@ -28,6 +28,7 @@ Preserve `control.json`; never modify it.
    - `VERDICT: ACCEPT WITH NITS | CAUSE: none` — 1–2 minor doc/wording nits that do NOT affect correctness, scope, or testability; list the nits concisely and **pass straight to Step 3** (do not burn a planner rework round).
    - `VERDICT: REJECT | CAUSE: <plan_fact|plan_design|scope|env>` — blocking defect(s) with exact `file:line` or spec-item citations and concrete fix requirements.
 5. **Write `.pipeline/<feature>/reviews/plan-review-NN.md`** (next sequential `NN`, line 1 = exact `VERDICT: ... | CAUSE: ...` header, followed by verified citations and findings).
+   Run `python3 <this skill's base dir>/../pipeline-preflight/scripts/check-plan.py --review plan <review-file>`. On any error, STOP before changing state or committing.
 6. **Disposition — ONE atomic trunk commit** (`plan-review-NN.md` + `current.json` + `journal.md`):
    - **`ACCEPT` or `ACCEPT WITH NITS`:** record `current.json.approved_plan_blob` (`git rev-parse HEAD:.pipeline/<feature>/plan.md`):
      - If `.pipeline/<feature>/control.json` explicitly sets `"pause_after_plan": true`: set `current.json.stage = "plan-review"`, append `plan-review→human · blocked` (NEXT `Await human plan approval.`), commit, push, STOP. (Human approves by recording `human→impl · completed` or running `run-loop.py approve-plan`.)

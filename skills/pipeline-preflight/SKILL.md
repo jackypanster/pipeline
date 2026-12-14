@@ -34,7 +34,8 @@ Output grammar (stdout, one line per check):
 **`PLAN …`** (`scripts/check-plan.py`, read-only, python3 stdlib): on `plan-review`/`impl`/`review`/`hunt`
 entry, validates the **committed** `HEAD:.pipeline/<feature>/plan.md` Git blob (unaffected by
 checkout filters; stops on uncommitted local `plan.md` edits), checks YAML frontmatter with no
-duplicate keys, explicit non-empty `verify:` list, and explicit `forbid-paths:` list (`[]` allowed).
+duplicate keys, matching `feature`, nonempty `planner_model`, explicit non-empty `verify:` list, and explicit `forbid-paths:` list (`[]` allowed).
+The shared check also requires baseline citations, numbered specs and T1–T10 rows as defined in CONTRACT.md. Before commit, use `--draft FEATURE FILE`, `--review plan FILE`, or `--review code FILE feat/FEATURE@SHA40`. Exit 0 means valid structure, including a well-formed rejection.
 On `impl`/`review`, ALSO requires committed `HEAD:.pipeline/current.json`'s `approved_plan_blob` to match `HEAD:.pipeline/<feature>/plan.md`.
 `hunt` is advisory (never STOPs). On mandatory stages, missing checker, `PLAN stop`, or checker
 error all exit `2` (`PREFLIGHT STOP`).

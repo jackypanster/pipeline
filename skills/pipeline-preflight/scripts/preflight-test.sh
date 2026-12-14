@@ -57,6 +57,19 @@ improve:     think'
 
 DEFAULT_CONTROL='{ "schema_version": 1, "mode": "coordinated", "merge_gate": "human-direct" }'
 
+PLAN_BODY='## Baseline Evidence
+- .gitignore:1
+- .gitignore:2
+- .gitignore:3
+## Specifications
+1. Demo spec
+## Acceptance Matrix (T1-T10)
+- T1: demo'
+for i in {2..10}; do
+  PLAN_BODY="$PLAN_BODY
+- T$i: demo $i"
+done
+
 DEFAULT_PLAN='---
 feature: demo-feature
 planner_model: frontier-a
@@ -65,12 +78,7 @@ verify:
 forbid-paths:
   - "secrets/"
 ---
-## Baseline Evidence
-- README.md:1
-## Specifications
-1. Demo spec
-## Acceptance Matrix (T1-T10)
-- T1: demo'
+'"$PLAN_BODY"
 
 WORK=""
 COMMIT=""
@@ -319,20 +327,12 @@ unset FX_NEXT
 
 # 16i. committed CRLF plan.md blob passes plan-review, impl, and review with raw CRLF blob SHA pinned
 build crlf-plan
-python3 - "$WORK/.pipeline/$FEATURE/plan.md" "$FEATURE" <<'PY'
+python3 - "$WORK/.pipeline/$FEATURE/plan.md" <<'PYTHON'
 import sys
-p, feat = sys.argv[1], sys.argv[2]
-content = (
-    f"---\r\n"
-    f"feature: {feat}\r\n"
-    f"verify:\r\n"
-    f"  - \"true\"\r\n"
-    f"forbid-paths: []\r\n"
-    f"---\r\n"
-    f"## Specs\r\n1. CRLF plan test\r\n"
-)
-open(p, "wb").write(content.encode("utf-8"))
-PY
+from pathlib import Path
+p = Path(sys.argv[1])
+p.write_bytes(p.read_text().replace("\n", "\r\n").encode("utf-8"))
+PYTHON
 git -C "$WORK" -c core.autocrlf=false add ".pipeline/$FEATURE/plan.md"
 git -C "$WORK" -c core.autocrlf=false commit --quiet -m "commit crlf plan"
 crlf_blob="$(git -C "$WORK" rev-parse "HEAD:.pipeline/$FEATURE/plan.md")"
@@ -349,20 +349,21 @@ PY
 git -C "$WORK" add .pipeline/current.json
 git -C "$WORK" commit --quiet -m "pin crlf plan blob"
 git -C "$WORK" push --quiet origin main
-run_case 16i-crlf-plan-review 0 "PLAN ok feature=$FEATURE verify=1 forbid=0|PREFLIGHT OK stage=plan-review" \
+run_case 16i-crlf-plan-review 0 "PLAN ok feature=$FEATURE verify=1 forbid=1|PREFLIGHT OK stage=plan-review" \
   --stage plan-review --repo "$WORK"
-run_case 16j-crlf-impl 0 "PLAN ok feature=$FEATURE verify=1 forbid=0|PREFLIGHT OK stage=impl" \
+run_case 16j-crlf-impl 0 "PLAN ok feature=$FEATURE verify=1 forbid=1|PREFLIGHT OK stage=impl" \
   --stage impl --repo "$WORK"
-run_case 16k-crlf-review 0 "PLAN ok feature=$FEATURE verify=1 forbid=0|PREFLIGHT OK stage=review" \
+run_case 16k-crlf-review 0 "PLAN ok feature=$FEATURE verify=1 forbid=1|PREFLIGHT OK stage=review" \
   --stage review --repo "$WORK"
 
 # 17. plan.md with empty verify stops
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify: []
 forbid-paths: []
 ---
-body' build empty-verify
+'"$PLAN_BODY" build empty-verify
 run_case 17-empty-verify 2 "PLAN stop plan-verify-empty|PREFLIGHT STOP plan-verify-empty" \
   --stage plan-review --repo "$WORK"
 unset FX_PLAN_BODY
@@ -370,10 +371,11 @@ unset FX_PLAN_BODY
 # 17b. plan.md with bare scalar verify stops
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify: pytest
 forbid-paths: []
 ---
-body' build scalar-verify
+'"$PLAN_BODY" build scalar-verify
 run_case 17b-scalar-verify 2 "PLAN stop plan-verify-invalid|PREFLIGHT STOP plan-verify-invalid" \
   --stage plan-review --repo "$WORK"
 unset FX_PLAN_BODY
@@ -381,19 +383,21 @@ unset FX_PLAN_BODY
 # 17c. plan.md missing forbid-paths stops; empty list [] succeeds
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify:
   - "true"
 ---
-body' build missing-forbid
+'"$PLAN_BODY" build missing-forbid
 run_case 17c-missing-forbid 2 "PLAN stop plan-forbid-paths-missing|PREFLIGHT STOP plan-forbid-paths-missing" \
   --stage impl --repo "$WORK"
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify:
   - "true"
 forbid-paths: []
 ---
-body' build empty-forbid-ok
+'"$PLAN_BODY" build empty-forbid-ok
 run_case 17d-empty-forbid-ok 0 "PLAN ok feature=$FEATURE verify=1 forbid=0|PREFLIGHT OK stage=impl" \
   --stage impl --repo "$WORK"
 unset FX_PLAN_BODY
@@ -401,24 +405,31 @@ unset FX_PLAN_BODY
 # 17e. plan.md with bare `forbid-paths:` (no items, no []) stops; duplicate key stops
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify:
   - "true"
 forbid-paths:
 ---
-body' build bare-forbid
+'"$PLAN_BODY" build bare-forbid
 run_case 17e-bare-forbid 2 "PLAN stop plan-forbid-paths-invalid|PREFLIGHT STOP plan-forbid-paths-invalid" \
   --stage impl --repo "$WORK"
 FX_PLAN_BODY='---
 feature: demo-feature
+planner_model: frontier-a
 verify:
   - "true"
 forbid-paths:
   - "secrets/"
 forbid-paths: []
 ---
-body' build dup-key
+'"$PLAN_BODY" build dup-key
 run_case 17f-dup-key 2 "PLAN stop plan-duplicate-key forbid-paths|PREFLIGHT STOP plan-duplicate-key" \
   --stage impl --repo "$WORK"
+unset FX_PLAN_BODY
+
+FX_PLAN_BODY="${DEFAULT_PLAN%'- T10:'*}" build missing-t10
+run_case 17g-missing-t10 2 "PLAN stop plan-acceptance-missing T10|PREFLIGHT STOP plan-acceptance-missing" \
+  --stage plan-review --repo "$WORK"
 unset FX_PLAN_BODY
 
 # 18. plan.md without frontmatter stops
