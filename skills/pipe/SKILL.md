@@ -23,7 +23,11 @@ Runner path: `RUNNER="<this skill's base dir>/../pipeline-coordinate/scripts/run
    - If missing, run `python3 "$RUNNER" init-config` (probes installed CLIs and writes a ready-to-edit
      template; see `runners.example.json` in this skill dir for swappable presets).
    - Never commit `runners.json` to any repo.
-2. **Launch the full 4-step workflow (background by default for long tasks):**
+2. **Launch the full 4-step workflow (background by default for long tasks):** this session takes
+   over Step 4 later, so before `run`/`resume` warn the operator if its model visibly matches
+   `planner` or `implementer` (matching `reviewer` is fine). A warning is advisory: do not block,
+   reconfigure, or switch models; independence is still verified fail-closed when arming.
+
    ```bash
    python3 "$RUNNER" run \
      --repo <target-repo-abs-path> \
@@ -31,6 +35,7 @@ Runner path: `RUNNER="<this skill's base dir>/../pipeline-coordinate/scripts/run
      --idea "<clear task requirement>" \
      [--push] [--background]
    ```
+
    - **Continuous execution:** Step 1 (`planner`) writes `.pipeline/<feature>/plan.md` → Step 2
      (`reviewer`) reviews it (auto-loops back to Step 1 on `REJECT < 3`, auto-advances to Step 3 on
      `ACCEPT` / `ACCEPT WITH NITS` with **0 planner tokens** afterward) → Step 3 (`implementer`)
