@@ -624,6 +624,8 @@ print("Done implementing.")
         cr18 = (w18 / ".pipeline" / FEATURE / "reviews" / "code-review-01.md").read_text()
         check("18-omitted-assumptions-deterministic-reject",
               r18.returncode == 2 and cur18["review_rejects"] == 3
+              and r18.stdout.count("Step 4 verdict=REJECT source=gate cause=scope") == 3
+              and "requesting reviewer" not in r18.stdout
               and "VERDICT: REJECT | CAUSE: scope" in cr18 and "VERDICT: ACCEPT" in q18.read_text(),
               f"rc={r18.returncode} cur18={cur18} cr18={cr18[:100]!r} q18={q18.read_text()!r}")
 
@@ -649,6 +651,10 @@ sys.exit(1 if n == 2 else 0)
         impl_runs19 = (root / "cnt19").read_text().strip() if (root / "cnt19").exists() else "0"
         check("19-step4-verify-fail-routes-impl-bug-and-recovers",
               r19.returncode == 0 and cur19["review_rejects"] == 1 and impl_runs19 == "2"
+              and r19.stdout.count("Step 4 independent verify") == 2
+              and r19.stdout.count("Step 4 requesting reviewer") == 1
+              and 0 <= r19.stdout.find("Step 4 verdict=REJECT source=gate cause=impl_bug")
+              < r19.stdout.find("Step 4 requesting reviewer") < r19.stdout.find("Step 4 verdict=ACCEPT source=reviewer")
               and "VERDICT: REJECT | CAUSE: impl_bug" in cr19_1 and "> VERDICT: ACCEPT | CAUSE: none" in cr19_1,
               f"rc={r19.returncode} impl_runs={impl_runs19} cur19={cur19} cr19_1={cr19_1[:100]!r} err={r19.stderr}")
 
@@ -675,6 +681,7 @@ print("Evidence checked.")
             feature_dir = w20 / ".pipeline" / FEATURE
             residue = w20 / ".git/pipeline-worktrees" / FEATURE / "stray_reviewer_edit.tmp"
             check(name, r20.returncode == 4 and "worktree mutated" in r20.stderr
+                  and "Step 4 requesting reviewer" in r20.stdout and "Step 4 verdict=" not in r20.stdout
                   and not _git(w20, "status", "--porcelain", "-uall", env=git_env)
                   and counter.read_text() == "1" and cur20["review_rejects"] == 0
                   and " · review→" not in (feature_dir / "journal.md").read_text()
@@ -815,6 +822,7 @@ print(f"authored plan revision {n}")
         st24_obj = json.loads(st24.stdout) if st24.returncode == 0 else {}
         check("24-full-4step-e2e-auto-loops-with-zero-planner-tokens-in-phase2",
               r24.returncode == 0 and plan_runs24 == "2" and impl_runs24 == "2"
+              and "Step 4 verdict=REJECT source=reviewer cause=impl_bug" in r24.stdout
               and cur24.get("plan_rejects") == 1 and cur24.get("review_rejects") == 1
               and st24_obj.get("status") == "accept" and st24_obj.get("exit_code") == 0,
               f"rc={r24.returncode} plan_runs={plan_runs24} impl_runs={impl_runs24} cur24={cur24} st={st24_obj} err={r24.stderr}")
@@ -842,6 +850,8 @@ print(f"authored plan revision {n}")
         check("25-full-4step-background-status-logs",
               r25.returncode == 0 and "RUN_STARTED" in r25.stdout
               and st25_obj.get("status") == "accept" and st25_obj.get("exit_code") == 0
+              and 0 <= lg25.stdout.find("Step 4 independent verify") < lg25.stdout.find("Step 4 requesting reviewer")
+              < lg25.stdout.find("Step 4 verdict=ACCEPT source=reviewer") < lg25.stdout.find("PHASE2 ACCEPT")
               and lg25.returncode == 0 and "PHASE2 ACCEPT" in lg25.stdout,
               f"r25={r25.returncode}/{r25.stdout}/{r25.stderr} st25={st25_obj} lg={lg25.stdout[-200:]!r}")
 
