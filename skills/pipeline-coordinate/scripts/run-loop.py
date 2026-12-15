@@ -2347,6 +2347,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
 
         _emit(status="running", phase="phase2", step="review", head_sha=after_sha, review_rejects=review_rejects)
         impl_report_text = impl_report.read_text(encoding="utf-8") if impl_report.is_file() else ""
+        _log(f"Step 4 independent verify head={after_sha[:10]}")
         step4_verify, step4_vfail = _run_verify_pass(wt_dir, feat_branch, after_sha, verify_cmds, verify_timeout)
         rev_body = None
         if step4_vfail is not None:
@@ -2367,6 +2368,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             )
 
         if rev_body is not None:
+            verdict_source = "gate"
             by_tag = f"reviewer:{rev_cfg['model_id']}(deterministic-gate)"
         else:
             diff_stat, stat_non_utf8 = _git_lossy_text(wt_dir, ["diff", "--stat", f"{base_sha}..{after_sha}"])
@@ -2408,6 +2410,8 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
                     ("impl", recorded_impl_model),
                 ] + [("impl", m) for m in impl_contributors],
             )
+            verdict_source = "reviewer"
+            _log(f"Step 4 requesting reviewer head={after_sha[:10]}")
             rrc, rout, rerr, rto, rev_usage = _invoke_and_record(rev_cfg, review_prompt, cwd=wt_dir, state_dir=state_dir, phase="phase2", role="review", feature=feature)
             if rto or rrc != 0:
                 _die(4, f"reviewer CLI failed (rc={rrc}, timed_out={rto}): {rerr.strip()[:300]}")
@@ -2430,6 +2434,7 @@ def _run_phase2_locked(repo, common_dir, feature, cur, cur_path, trunk, trunk_he
             _die(4, f"worktree mutated during Step 4 review (expected {feat_branch}@{after_sha}, "
                     f"got {final_br}@{final_sha}, dirty={bool(final_dirty)})")
 
+        _log(f"Step 4 verdict={verdict} source={verdict_source} cause={cause} head={after_sha[:10]}")
         if verdict == "ACCEPT":
             if do_push:
                 _ensure_remote_feature_sha(wt_dir, feat_branch, after_sha)

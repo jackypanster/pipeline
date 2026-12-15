@@ -45,9 +45,9 @@ Runner path: `RUNNER="<this skill's base dir>/../pipeline-coordinate/scripts/run
      - `exit 3` (`status=needs_human` / `escalated` / `paused_after_plan`): planner asked
        `NEEDS_HUMAN` questions, Step 4 hit `plan_fact|plan_design|env`, or `pause_after_plan=true`.
      - `exit 4` (`status=error`): CLI crash/timeout, model collision, dirty trunk, or contract violation.
-3. **Monitor, resume, or stop background runs:**
-   - Check live progress/PID/stage/rejects: `python3 "$RUNNER" status --repo <repo> [--feature <slug>] [--json]`
-   - Inspect background logs: `python3 "$RUNNER" logs --repo <repo> [--feature <slug>] [--tail 80]`
+3. **Monitor background runs through completion or a stop, including after resume:**
+   - Poll `python3 "$RUNNER" status --repo <repo> --feature <slug> --json`. Tell the user about step changes, retries (cause if known), and stops (next action). Skip elapsed-only updates.
+   - Use `python3 "$RUNNER" logs --repo <repo> --feature <slug> --tail 80` for context. Summarize only the current run. Step 4 checks can reject without a reviewer (`source=gate`). A reviewer request alone cannot confirm activity. Check terminal status before reporting completion.
    - Resume after answering `NEEDS_HUMAN` questions (or after `pause_after_plan` / env fix):
      `python3 "$RUNNER" resume --repo <repo> --feature <slug> [--answer "<answer>"] [--push] [--background]`
    - Stop a running background job cleanly: `python3 "$RUNNER" stop --repo <repo> --feature <slug>`
