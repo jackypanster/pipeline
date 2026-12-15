@@ -20,7 +20,9 @@ If the PR is a **toolchain meta-PR** — a diff to *this pipeline repo's* own fi
 `CONTRACT.md`, `DESIGN.md`, `README.md`, `roles.yaml`, etc.), or a sibling toolchain repo
 (`pipeline-driver` / `pipeline-dashboard` / `pipeline-dispatch`) with **no `.pipeline/` feature
 state** — run **meta-PR mode ONLY** (skip feature steps 0–6):
-1. Run `check` on the diff: is it a real improvement (not a weakening)? Does it preserve every hard
+
+1. Verify this session neither planned nor authored the diff and its model differs from the author's;
+   otherwise report the conflict and STOP. Run `check` on the diff: is it a real improvement (not a weakening)? Does it preserve every hard
    rule and frozen invariant (explicit human approval required to change frozen invariants)?
 2. **Size-budget axis:** for each `skills/*/SKILL.md` with net growth `(added - deleted) > 0` AND
    post-merge `wc -l > 120`, the PR body MUST carry an explicit size-budget justification (why not
@@ -28,7 +30,8 @@ state** — run **meta-PR mode ONLY** (skip feature steps 0–6):
 3. **Evidence tier:** tag every blocking finding `observed` (repro/citation) or `hypothetical`
    (reasoned-only). For this single-operator toolchain, `hypothetical` does NOT block unless it
    violates a hard rule or frozen invariant.
-4. Post the verdict as a PR comment, then on direct human confirm via the same GO-gate (step 6),
+4. Post the verdict as a PR comment. Verify the live PR head matches the reviewed diff, show the
+   review and diff in this chat, then on direct human confirm via the same GO-gate (step 6),
    **squash-merge**. Only-reviewer-merges, human-confirm, never-force-push all still bind.
 
 ## Feature mode steps
@@ -58,7 +61,8 @@ state** — run **meta-PR mode ONLY** (skip feature steps 0–6):
 6. **GO-gate & squash-merge (ONLY on `ACCEPT`):**
    - On headless takeover, run the same step 4 report check against the pinned journal head before arming. Require `ACCEPT`. A successful format check alone grants no merge authority.
    - **Headless same-session takeover:** after `run-loop.py` exits `0` (`status=accept`), the session that launched `pipe` continues here without opening another window. Run step 0 preflight and resolve the `review` slot before any write. First verify that this session's model differs from the planner, implementer, and every prior contributor recorded in `current.json`, `impl-report.md`, and `journal.md`; if it does not, report the conflict and do not arm or merge. Read the full 40-hex SHA from the `journal.md` tail only when its transition is `review→review · completed`; `review→done` or any other tail must not re-arm. Require it to match the existing `code-review-NN.md` (`VERDICT: ACCEPT` + `Reviewed-Head`) and the live PR/branch head. Present the review and diff for human inspection. Do not rerun the completed review, write another verdict, or treat the runner's completion notification as human confirmation. Then arm this GO-gate and STOP.
-   - **Terminal session:** print `APPROVED head=<full 40-hex SHA> — reply IN THIS session with ENTIRE trimmed text 'go' (or 'merge'/'confirm', case-insensitive) to squash-merge; anything else disarms.` STOP. Consume ONLY on that exact direct operator reply in this same session (never relayed/forwarded, never substring) AND after re-verifying the PR/branch head still equals the exact armed 40-hex SHA (moved head ⇒ disarm, re-review). The headless same-session takeover above supplies the verified evidence before this prompt.
+   - **Current chat or terminal session:** print `APPROVED head=<full 40-hex SHA> — reply IN THIS session with ENTIRE trimmed text 'go' (or 'merge'/'confirm', case-insensitive) to squash-merge; anything else disarms.` STOP. Consume ONLY the operator's next direct message in this same session when it is exactly that token (never relayed/forwarded, never substring), AND only after re-verifying, immediately before merging, that the live PR/branch head still equals the armed 40-hex SHA (moved head ⇒ disarm, re-review). The headless same-session takeover above supplies the verified evidence before this prompt.
+   - **No redirect:** never open, pop up, or redirect to another terminal, window, or session to collect the reply. If this session cannot hold the gate (independence conflict, lost armed context, moved head), disarm and STOP with the reason.
    - **Multica issue-thread form (headless):** post the arming comment naming the approved full head SHA and telling the operator to comment `go`/`merge`/`confirm`. Consume ONLY after ONE complete unfolded `multica issue comment list <issue> --full --output json` (no cursor truncation, ordered by `created_at` with no tie) proving your arming comment is your latest, the first comment after it is `author_type: member` with exact trimmed token, and PR head == armed SHA; any failure disarms and replies once with the reason.
    - **On confirm:** squash-merge the exact armed SHA via forge adapter (`gh pr merge --squash --match-head-commit <sha40>` where supported; delete `feat/<feature>`), set `current.json.stage = "done"`, append `review→done · completed` to `journal.md`, commit + push trunk.
 

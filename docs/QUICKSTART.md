@@ -176,7 +176,7 @@ python3 "$RUNNER" stop --repo /path/to/repo --feature my-feat
 
 退出码速查：`0` = `ACCEPT`（待人工 GO-gate 合并）｜`2` = 3 次打回熔断或重试上限｜`3` = `NEEDS_HUMAN` / `plan_fact` / `plan_design` / `env` 人工介入｜`4` = 模型冲突 / 脏工作区 / CLI 崩溃｜`64` = 配置或参数错误。
 
-`ACCEPT` 后无需新开窗口。启动 `pipe` 的会话直接接管交互式 `pipeline-review`，核对 reviewer 独立性和固定 SHA，展示 Review 与 diff 供人工终验，然后等待下一条直接输入的 `go` / `merge` / `confirm`。身份冲突、SHA 不一致或其他回复都会停止或撤销门禁；后台通知和 Agent 输出不算人工确认。
+`run` / `resume` 前，若启动 `pipe` 的会话模型明显与 `planner` 或 `implementer` 相同，会先提醒（与 `reviewer` 相同没问题）；提醒不阻塞、不改配置。`ACCEPT` 后绝不新开或跳转窗口、终端、会话。启动 `pipe` 的会话直接接管交互式 `pipeline-review`，核对 reviewer 独立性和固定 SHA，展示 Review 与 diff 供人工终验，然后等待下一条直接输入的 `go` / `merge` / `confirm`。身份冲突、SHA 不一致或其他回复都会停止或撤销门禁；后台通知和 Agent 输出不算人工确认。
 
 ---
 
@@ -231,5 +231,5 @@ plite summary
 
 1. **绝不提交本机模型配置**：`~/.config/pipeline/runners.json` 只留在本机；仓库文件里不硬编码具体厂商/模型名。
 2. **绝不绕过隔离或自动合并**：遇到模型冲突（exit 4 / `PLITE ERROR`）或 3 次熔断（exit 2）必须停下报给人类；合并永远由人类确认。
-3. **纯文档/Skill 改写别用 feature-mode `pipe`**：修改 `SKILL.md` / 文档请直接改或走 `pipeline-improve`，避免触发无意义的代码变异测试。
+3. **纯文档/Skill 改写别用 feature-mode `pipe`**：修改 `SKILL.md` / 文档请直接改或走 `pipeline-improve`，避免触发无意义的代码变异测试。要评审合入的 `pipeline-improve` 改动由独立的非交互作者运行改稿（只做授权范围内的事），发起对话不写稿、保持独立，之后在本对话评审并收 `go`；没有独立作者通路就停下。
 4. **别手改 `~/.agents/pipeline`**：这是只读消费克隆；改协议或脚本请改源码仓并走 `pipeline-update` 同步。
